@@ -35,12 +35,12 @@
 				<field name="SANDBOX_URL" type="pnefield" fieldtype="text" label="PAYNETEASY_SANDBOX_URL" required="true"/>
 				<field name="SANDBOX_END_POINT" type="pnefield" fieldtype="text" label="PAYNETEASY_SANDBOX_END_POINT" required="true"/>
 				<field name="SANDBOX_LOGIN" type="pnefield" fieldtype="text" label="PAYNETEASY_SANDBOX_LOGIN" required="true"/>
-				<field name="SANDBOX_CONTROL_KEY" type="pnefield" fieldtype="text" label="PAYNETEASY_SANDBOX_CONTROL_KEY" required="true"/>
+				<field name="SANDBOX_CONTROL_KEY" type="pnefield" fieldtype="password" label="PAYNETEASY_SANDBOX_CONTROL_KEY" required="true"/>
 
 				<field name="LIVE_URL" type="pnefield" fieldtype="text" label="PAYNETEASY_LIVE_URL" required="true"/>
 				<field name="LIVE_END_POINT" type="pnefield" fieldtype="text" label="PAYNETEASY_LIVE_END_POINT" required="true"/>
 				<field name="LIVE_LOGIN" type="pnefield" fieldtype="text" label="PAYNETEASY_LIVE_LOGIN" required="true"/>
-				<field name="LIVE_CONTROL_KEY" type="pnefield" fieldtype="text" label="PAYNETEASY_LIVE_CONTROL_KEY" required="true"/>
+				<field name="LIVE_CONTROL_KEY" type="pnefield" fieldtype="password" label="PAYNETEASY_LIVE_CONTROL_KEY" required="true"/>
 
 				<field name="IS_FORM" type="pnefield" fieldtype="checkbox" label="PAYNETEASY_IS_FORM"/>
 			</fieldset>

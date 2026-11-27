@@ -22,11 +22,12 @@ class PlgvmpaymentpayneteasyInstallerScript {
 				$this->createPluginTable($db);
 
 				if ($paymentMethodId = $this->createPaymentMethodIfMissing($db, $extensionId, (string)$parent->getManifest()->version))
-					$parent->getParent()->message = 'Open the Payneteasy <a class="text-decoration-underline" href="'.Route::_("index.php?option=com_virtuemart&view=paymentmethod&task=edit&cid[]=$paymentMethodId").'">payment method settings</a>';
+					$parent->getParent()->message = 'Open the Payneteasy <a class="text-decoration-underline" href="'
+						.htmlspecialchars(Route::_("index.php?option=com_virtuemart&view=paymentmethod&task=edit&cid[]=$paymentMethodId"), ENT_QUOTES, 'UTF-8').'">payment method settings</a>';
 			}
 			catch (\Throwable $e) {
 				Factory::getApplication()->enqueueMessage(
-					'Payneteasy: automatic setup after install did not fully complete ('.$e->getMessage().'). You can still finish it manually via Configuration -> Payment Methods -> New.',
+					'Payneteasy: automatic setup after install did not fully complete ('.htmlspecialchars($e->getMessage(), ENT_QUOTES, 'UTF-8').'). You can still finish it manually via Configuration -> Payment Methods -> New.',
 					'warning');
 			}
 	}
