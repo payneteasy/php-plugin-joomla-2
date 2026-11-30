@@ -12,7 +12,7 @@
         <downloads>
             <downloadurl type="full" format="zip">https://github.com/payneteasy/php-plugin-joomla-2/releases/download/v1.1.4/payneteasy.zip</downloadurl>
         </downloads>
-				<sha256>3cbbd70b9f318d77e98bdb68c99b5e1a19740bb07e261372f933b6365c6c4194</sha256>
+				<sha256>0fd6cd001e6ce6ac9dcf25d4b2d1e677bf5e309a939343c09061e8d34d1a1d89</sha256>
         <tags>
             <tag>stable</tag>
         </tags>
