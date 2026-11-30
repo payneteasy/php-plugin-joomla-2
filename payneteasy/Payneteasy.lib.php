@@ -59,16 +59,19 @@ namespace Payneteasy {
 	class PneConfig {
 		private const HIDDEN = true;
 
+		# login: 2 to 64 characters, a letter first, then letters, digits, '_' or '-'
+		private const LOGIN_RE = '/^[a-z][\\w-]{0,62}\\w$/i';
+
 		private bool $changed = false;
 		private $on_save, $on_input_key, $on_uninstall, $cfg = [
 			# [ value, regexp, shown name, is_hidden  ]
 			'SANDBOX_URL' => [ '', '|^https://(?:\\w+(?:-\\w+)*\\.)+\\w+/$|', 'Sandbox URL' ],
 			'SANDBOX_END_POINT' => [ '', '/^\d+$/', 'Sandbox End point Id' ],
-			'SANDBOX_LOGIN' => [ '', '/^[a-z][\\w-]*\\w$/i', 'Sandbox Login' ],
+			'SANDBOX_LOGIN' => [ '', self::LOGIN_RE, 'Sandbox Login' ],
 			'SANDBOX_CONTROL_KEY' => [ '', '/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i', 'Sandbox Control key' ],
 			'LIVE_URL' => [ '', '|^https://(?:\\w+(?:-\\w+)*\\.)+\\w+/$|', 'Live URL' ],
 			'LIVE_END_POINT' => [ '', '/^\d+$/', 'Live End point Id' ],
-			'LIVE_LOGIN' => [ '', '/^[a-z][\\w-]*\\w$/i', 'Live Login' ],
+			'LIVE_LOGIN' => [ '', self::LOGIN_RE, 'Live Login' ],
 			'LIVE_CONTROL_KEY' => [ '', '/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i', 'Live Control key' ],
 			'IS_MULTICURR' => [ '0' ],
 			'IS_LIVE' => [ '0' ],
@@ -101,12 +104,47 @@ namespace Payneteasy {
 			foreach ($hidden as $k)
 				$new->cfg[ $new->allowed_key($k, true) ] = [ '', null, null, self::HIDDEN ];
 
-			$loaded = @unserialize($on_load() ?: '');
+			$loaded = self::unserialize_settings((string)$on_load());
 			if (is_array($loaded))
 				foreach ($loaded as $k => $v)
-					$new->cfg[$k][0] = $v;
+					if (isset($new->cfg[$k]) && is_scalar($v))
+						$new->cfg[$k][0] = (string)$v;
 
 			return $new;
+		}
+
+		# Stored settings are a serialized array of scalars: no objects are created from them, a damaged value gives null
+		private static function unserialize_settings(string $raw): ?array {
+			if (!str_starts_with($raw, 'a:'))
+				return null;
+
+			set_error_handler(static fn() => true);
+			try
+				{ $loaded = unserialize($raw, [ 'allowed_classes' => false ]); }
+			finally
+				{ restore_error_handler(); }
+
+			return is_array($loaded) ? $loaded : null;
+		}
+
+		# Checks the values of the admin form before they are stored; returns the messages of the wrong ones
+		public static function value_errors(array $values): array {
+			$rules = [
+				'URL' => [ '|^https://(?:\\w+(?:-\\w+)*\\.)+\\w+/$|', 'gateway URL must be an https address ending with /' ],
+				'END_POINT' => [ '/^\\d{1,10}$/', 'endpoint ID must be a number' ],
+				'LOGIN' => [ self::LOGIN_RE, 'login must be 2 to 64 characters: letters, digits, "_" or "-", starting with a letter' ],
+				'CONTROL_KEY' => [ '/^[\\da-f]{8}(?:-[\\da-f]{4}){3}-[\\da-f]{12}$/i', 'control key has an invalid format' ] ];
+
+			$errors = [];
+			foreach ([ 'SANDBOX' => 'Sandbox', 'LIVE' => 'Live' ] as $section => $title)
+				foreach ($rules as $key => [ $re, $msg ]) {
+					$v = is_scalar($values[$section.'_'.$key] ?? null) ? trim((string)$values[$section.'_'.$key]) : '';
+
+					if (!preg_match($re, $v))
+						$errors[] = "$title $msg";
+				}
+
+			return $errors;
 		}
 
 		public function __get(string $k)

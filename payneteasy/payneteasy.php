@@ -10,6 +10,8 @@ use Payneteasy\PneConfig;
 use Payneteasy\PneUnknownResultException;
 
 class plgVmPaymentPayneteasy extends vmPSPlugin {
+	private const ELEMENT_NAME = 'payneteasy';
+
 	private static PneApi $Api;
 
 	public function __construct(&$subject, $config) {
@@ -39,10 +41,12 @@ class plgVmPaymentPayneteasy extends vmPSPlugin {
 	private static function Api($Method): PneApi
 		{ return self::$Api ??= new PneApi( PneConfig::fetchkey_only(fn($k) => strpos($k, 'IS_') === 0 ? (bool)($Method->$k ?? null) : ($Method->$k ?? null)) ); }
 
-	private function returnUrl(stdClass $Details): string {
+	// The customer's return address; the gateway's server callback has its own address (callback=1) with the same key
+	private function returnUrl(stdClass $Details, bool $callback=false): string {
 		return JRoute::_(JURI::root() .'index.php?option=com_virtuemart&view=pluginresponse&task=pluginresponsereceived'
 			."&orderId={$Details->virtuemart_order_id}&methodId={$Details->virtuemart_paymentmethod_id}"
-			.'&key='.self::returnKey((int)$Details->virtuemart_order_id, (string)$Details->order_number));
+			.'&key='.self::returnKey((int)$Details->virtuemart_order_id, (string)$Details->order_number)
+			.($callback ? '&callback=1' : ''));
 	}
 
 	// The return address is known to the customer and the gateway only
@@ -161,7 +165,7 @@ class plgVmPaymentPayneteasy extends vmPSPlugin {
 			'redirect_success_url' => $ret_url,
 			'redirect_fail_url' => $ret_url,
 			'redirect_url' => $ret_url,
-			'server_callback_url' => $ret_url ];
+			'server_callback_url' => $this->returnUrl($Details, true) ];
 
 		return $data;
 	}
@@ -254,6 +258,7 @@ class plgVmPaymentPayneteasy extends vmPSPlugin {
 
 	public function plgVmOnPaymentResponseReceived(string &$html, &$paymentResponse) {
 		[ $reqOrderId, $methodId ] = [ self::reqInt('orderId'), self::reqInt('methodId') ];
+		$isCallback = self::reqInt('callback') === 1;
 
 		if (!($Method = $this->getVmPluginMethod($methodId)))
 			return null;
@@ -264,19 +269,81 @@ class plgVmPaymentPayneteasy extends vmPSPlugin {
 		// Anyone can open this address: unless the customer of the order asks, the answer says nothing about the order
 		[ $thanks, $paymentResponse, $html ] = [ $paymentResponse, '', self::_T('PAYMENT_NEUTRAL') ];
 
-		// Only orders paid with this method
+		// Unknown order or an order paid with another method: the same answer as for any other order
+		if (!($aOrder = $this->currentOrder($reqOrderId))
+				|| (int)$aOrder['details']['BT']->virtuemart_paymentmethod_id !== (int)$Method->virtuemart_paymentmethod_id) {
+			if ($isCallback)
+				self::answerCallback();
+
+			return;
+		}
+
+		// A request that is neither the customer's return nor the gateway's notification (both carry the key
+		// of the order), nor from the logged-in customer of the order, changes nothing and asks the gateway nothing
+		if (!self::isCustomer($aOrder['details']['BT'], $reqOrderId)
+				&& !($isCallback && hash_equals(self::returnKey($reqOrderId, (string)$aOrder['details']['BT']->order_number), self::reqStr('key')))) {
+			if ($isCallback)
+				self::answerCallback();
+
+			return;
+		}
+
+		// One response per order at a time: a parallel response waits for the lock and then reads the order as it is
+		$Db = JFactory::getDbo();
+		$lock = 'payneteasy_'.substr(hash('sha256', (string)$aOrder['details']['BT']->order_number), 0, 40);
+
+		if ((string)$Db->setQuery('SELECT GET_LOCK('.$Db->quote($lock).', 30)')->loadResult() !== '1') {
+			// Another response of the order is still running: the order is not changed here, the customer waits
+			if ($isCallback)
+				self::answerCallback();
+
+			if (!$isCallback && self::isCustomer($aOrder['details']['BT'], $reqOrderId))
+				$html = self::tickerHtml($reqOrderId, $methodId, self::returnKey($reqOrderId, (string)$aOrder['details']['BT']->order_number));
+
+			return;
+		}
+
+		try
+			{ $raw = $this->processResponse($reqOrderId, $methodId, $Method, $thanks, $isCallback, $html, $paymentResponse); }
+		finally
+			{ $Db->setQuery('SELECT RELEASE_LOCK('.$Db->quote($lock).')')->execute(); }
+
+		// The gateway's notification is answered with a short text, without a redirect
+		if ($isCallback)
+			self::answerCallback();
+
+		if (null !== $raw) {
+			echo $raw;
+			JFactory::getApplication()->close();
+		}
+	}
+
+	// The gateway's notification gets this answer, it is not a page for the customer
+	private static function answerCallback(): void {
+		header('Content-Type: text/plain; charset=UTF-8');
+		echo 'OK';
+		JFactory::getApplication()->close();
+	}
+
+	// Processes one response for the order; returns the gateway page for the customer, if there is one
+	private function processResponse(int $reqOrderId, int $methodId, $Method, $thanks, bool $isCallback, string &$html, &$paymentResponse): ?string {
+		// The order is read again: a parallel response may have changed it while this one waited for the lock
 		if (!($aOrder = $this->currentOrder($reqOrderId))
 				|| (int)($BT = $aOrder['details']['BT'])->virtuemart_paymentmethod_id !== (int)$Method->virtuemart_paymentmethod_id)
-			return;
+			return null;
 
-		$isCustomer = self::isCustomer($BT, $reqOrderId);
+		// The gateway's notification has to carry the return key of the order
+		if ($isCallback && !hash_equals(self::returnKey($reqOrderId, (string)$BT->order_number), self::reqStr('key')))
+			return null;
+
+		$isCustomer = !$isCallback && self::isCustomer($BT, $reqOrderId);
 
 		// Change the status only of an order waiting for payment
 		if (!in_array($BT->order_status, [ 'P', 'U' ], true)) {
 			if ($isCustomer && ($result = [ 'F'=>'APPROVED', 'C'=>'APPROVED', 'S'=>'APPROVED', 'D'=>'DECLINED' ][$BT->order_status] ?? null))
 				[ $paymentResponse, $html ] = $this->resultPage($BT, self::_T("PAYMENT_$result"), 'APPROVED' == $result ? $thanks : '');
 
-			return;
+			return null;
 		}
 
 		// All attempts of the order are checked, newest first: an approved one wins.
@@ -321,7 +388,7 @@ class plgVmPaymentPayneteasy extends vmPSPlugin {
 				// "processing", an unknown status or a failed status request (no status): the result is not known yet
 				$is_pending = true;
 
-				if (0 === $i && isset($aResult['html']))
+				if (0 === $i && $is_ours && isset($aResult['html']))
 					$form = $aResult['html'];
 			}
 		}
@@ -333,7 +400,7 @@ class plgVmPaymentPayneteasy extends vmPSPlugin {
 			if ($isCustomer)
 				[ $paymentResponse, $html ] = $this->resultPage($BT, $text, $thanks);
 
-			return;
+			return null;
 		}
 
 		// Approved, but not for the amount and currency of the order: the order is not confirmed, the merchant is told once
@@ -348,30 +415,30 @@ class plgVmPaymentPayneteasy extends vmPSPlugin {
 			if ($isCustomer)
 				$html = self::_T('PAYMENT_CHECK');
 
-			return;
+			return null;
 		}
 
 		// Only a final gateway status changes the order: while the result of any attempt is not known, it waits for payment
 		if ($is_pending) {
-			if ($isCustomer && isset($form)) {
-				echo $form;
-				JFactory::getApplication()->close();
-			}
+			// The 3-D Secure page of the gateway: only for the customer of the order
+			if ($isCustomer && isset($form))
+				return $form;
 
 			if ($isCustomer)
 				$html = self::tickerHtml($reqOrderId, $methodId, self::returnKey($reqOrderId, (string)$BT->order_number));
 
-			return;
+			return null;
 		}
 
 		if (!$last)
-			return;
+			return null;
 
 		$this->updateDetails($BT, $last);
 		$text = $this->updateOrder_html($BT, $Method, 'D', 'error' == $last['status']);
 
 		if ($isCustomer)
 			[ $paymentResponse, $html ] = $this->resultPage($BT, $text, '');
+		return null;
 	}
 
 	// The result page of the customer: [ paymentResponse, html ]
@@ -415,8 +482,8 @@ class plgVmPaymentPayneteasy extends vmPSPlugin {
 		if ($Data = $this->getDataByOrderId($virtuemart_order_id))
 			return '<table class="adminlist table">'
 				.$this->getHtmlHeaderBE()
-				.$this->getHtmlRowBE('PAYNETEASY_ORDER_ID', $Data->payneteasy_order_id)
-				.($Data->payneteasy_descriptor != '' ? $this->getHtmlRowBE('PAYNETEASY_DESCRIPTOR', $Data->payneteasy_descriptor) : '')
+				.$this->getHtmlRowBE('PAYNETEASY_ORDER_ID', htmlspecialchars((string)$Data->payneteasy_order_id, ENT_QUOTES, 'UTF-8'))
+				.($Data->payneteasy_descriptor != '' ? $this->getHtmlRowBE('PAYNETEASY_DESCRIPTOR', htmlspecialchars((string)$Data->payneteasy_descriptor, ENT_QUOTES, 'UTF-8')) : '')
 				.'</table>';
 
 		return '';
@@ -467,8 +534,17 @@ class plgVmPaymentPayneteasy extends vmPSPlugin {
 	public function plgVmDeclarePluginParamsPaymentVM3(&$data)
 		{ return $this->declarePluginParams('payment', $data); } 
 
-	public function plgVmSetOnTablePluginParamsPayment($name, $id, &$table)
-		{ return $this->setOnTablePluginParams($name, $id, $table); }
+	// The Payneteasy settings of the admin form are checked when the payment method is stored.
+	// VirtueMart calls this before the form data is bound to the table: the plugin is known by $name.
+	public function plgVmSetOnTablePluginParamsPayment($name, $id, &$table) {
+		$post = (array)vRequest::getPost();
+
+		if ($name === self::ELEMENT_NAME && isset($post['params']) && is_array($post['params'])
+				&& ($errors = PneConfig::value_errors($post['params'])))
+			JFactory::getApplication()->enqueueMessage('Payneteasy: '.htmlspecialchars(join('; ', $errors), ENT_QUOTES, 'UTF-8'), 'warning');
+
+		return $this->setOnTablePluginParams($name, $id, $table);
+	}
 
 	public function plgVmOnShowOrderFEPayment($virtuemart_order_id, $virtuemart_paymentmethod_id, &$payment_name)
 		{ $this->onShowOrderFE($virtuemart_order_id, $virtuemart_paymentmethod_id, $payment_name); }
