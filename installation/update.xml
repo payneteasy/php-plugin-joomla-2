@@ -7,12 +7,12 @@
         <type>plugin</type>
         <folder>vmpayment</folder>
         <client>0</client>
-        <version>1.1.4</version>
+        <version>1.1.5</version>
         <infourl title="Payneteasy">https://payneteasy.com</infourl>
         <downloads>
-            <downloadurl type="full" format="zip">https://github.com/payneteasy/php-plugin-joomla-2/releases/download/v1.1.4/payneteasy.zip</downloadurl>
+            <downloadurl type="full" format="zip">https://github.com/payneteasy/php-plugin-joomla-2/releases/download/v1.1.5/payneteasy.zip</downloadurl>
         </downloads>
-				<sha256>0fd6cd001e6ce6ac9dcf25d4b2d1e677bf5e309a939343c09061e8d34d1a1d89</sha256>
+				<sha256>609f26e4b50bb9f86fbba7ccd35c1cf82391bba6845c1bb752b3d713be8a96d4</sha256>
         <tags>
             <tag>stable</tag>
         </tags>

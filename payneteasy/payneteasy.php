@@ -12,6 +12,9 @@ use Payneteasy\PneUnknownResultException;
 class plgVmPaymentPayneteasy extends vmPSPlugin {
 	private const ELEMENT_NAME = 'payneteasy';
 
+	// Seconds between two status requests of one order made for the customer (the waiting page asks about every 4 seconds)
+	private const STATUS_INTERVAL = 3;
+
 	private static PneApi $Api;
 
 	public function __construct(&$subject, $config) {
@@ -346,6 +349,15 @@ class plgVmPaymentPayneteasy extends vmPSPlugin {
 			return null;
 		}
 
+		// For the customer the gateway is asked about the order not more often than once in STATUS_INTERVAL
+		// seconds; the gateway's notifications are not limited. In between the customer sees the waiting page.
+		if (!$isCallback && !self::mayAskGateway((string)$BT->order_number)) {
+			if ($isCustomer)
+				$html = self::tickerHtml($reqOrderId, $methodId, self::returnKey($reqOrderId, (string)$BT->order_number));
+
+			return null;
+		}
+
 		// All attempts of the order are checked, newest first: an approved one wins.
 		// The gateway is always asked, nothing is taken from the request.
 		$ids = $this->attemptIds($BT);
@@ -460,6 +472,20 @@ class plgVmPaymentPayneteasy extends vmPSPlugin {
 				self::_T('PAYMENT_PROCESSING'),
 				JRoute::_(JUri::root()."index.php?option=com_virtuemart&view=pluginresponse&task=pluginresponsereceived&orderId=$orderId&methodId=$methodId&key=$key"),
 				self::_T('CHECK_STATUS'));
+	}
+
+	// True when the gateway may be asked about the order now; the time of the request is kept in a file of the Joomla temp folder.
+	// Runs under the lock of the order. Without a writable temp folder the requests are not limited.
+	private static function mayAskGateway(string $orderNumber): bool {
+		$mark = rtrim((string)JFactory::getApplication()->get('tmp_path', sys_get_temp_dir()), '/').'/payneteasy-status-'.substr(hash('sha256', $orderNumber), 0, 32);
+
+		clearstatcache(true, $mark);
+		if (is_file($mark) && time() - (int)@filemtime($mark) < self::STATUS_INTERVAL)
+			return false;
+
+		@touch($mark);
+
+		return true;
 	}
 
 	private static function clearBrowserCartForm(): string
