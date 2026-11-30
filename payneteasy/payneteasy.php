@@ -278,6 +278,16 @@ class plgVmPaymentPayneteasy extends vmPSPlugin {
 			return;
 		}
 
+		// A request that is neither the customer's return nor the gateway's notification (both carry the key
+		// of the order), nor from the logged-in customer of the order, changes nothing and asks the gateway nothing
+		if (!self::isCustomer($aOrder['details']['BT'], $reqOrderId)
+				&& !($isCallback && hash_equals(self::returnKey($reqOrderId, (string)$aOrder['details']['BT']->order_number), self::reqStr('key')))) {
+			if ($isCallback)
+				self::answerCallback();
+
+			return;
+		}
+
 		// One response per order at a time: a parallel response waits for the lock and then reads the order as it is
 		$Db = JFactory::getDbo();
 		$lock = 'payneteasy_'.substr(hash('sha256', (string)$aOrder['details']['BT']->order_number), 0, 40);
@@ -524,11 +534,14 @@ class plgVmPaymentPayneteasy extends vmPSPlugin {
 	public function plgVmDeclarePluginParamsPaymentVM3(&$data)
 		{ return $this->declarePluginParams('payment', $data); } 
 
-	// The Payneteasy settings are checked before the payment method is stored
+	// The Payneteasy settings of the admin form are checked when the payment method is stored.
+	// VirtueMart calls this before the form data is bound to the table: the plugin is known by $name.
 	public function plgVmSetOnTablePluginParamsPayment($name, $id, &$table) {
-		if (($table->payment_element ?? '') === self::ELEMENT_NAME
-				&& ($errors = PneConfig::value_errors((array)vRequest::getVar('params', [], 'default', 'array'))))
-			throw new \RuntimeException('Payneteasy settings are not saved: '.join('; ', $errors));
+		$post = (array)vRequest::getPost();
+
+		if ($name === self::ELEMENT_NAME && isset($post['params']) && is_array($post['params'])
+				&& ($errors = PneConfig::value_errors($post['params'])))
+			JFactory::getApplication()->enqueueMessage('Payneteasy: '.htmlspecialchars(join('; ', $errors), ENT_QUOTES, 'UTF-8'), 'warning');
 
 		return $this->setOnTablePluginParams($name, $id, $table);
 	}
