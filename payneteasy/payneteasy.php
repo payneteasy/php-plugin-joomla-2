@@ -541,6 +541,10 @@ class plgVmPaymentPayneteasy extends vmPSPlugin {
 			if (!$this->checkConditions($Cart, $Method, $Cart->cartPrices))
 				continue;
 
+			// Wrong settings of the selected mode are not used for payments
+			if (PneConfig::value_errors((array)$Method))
+				continue;
+
 			$prices = $Cart->cartPrices;
 			$salesPrice = $this->setCartPrices($Cart, $prices, $Method);
 			$Method->{"{$this->_psType}_name"} = $this->renderPluginName($Method);
@@ -565,9 +569,11 @@ class plgVmPaymentPayneteasy extends vmPSPlugin {
 	public function plgVmSetOnTablePluginParamsPayment($name, $id, &$table) {
 		$post = (array)vRequest::getPost();
 
+		// VirtueMart stores the form as it is; a method with wrong settings is not offered at checkout
 		if ($name === self::ELEMENT_NAME && isset($post['params']) && is_array($post['params'])
 				&& ($errors = PneConfig::value_errors($post['params'])))
-			JFactory::getApplication()->enqueueMessage('Payneteasy: '.htmlspecialchars(join('; ', $errors), ENT_QUOTES, 'UTF-8'), 'warning');
+			JFactory::getApplication()->enqueueMessage('Payneteasy: '.htmlspecialchars(join('; ', $errors), ENT_QUOTES, 'UTF-8')
+				.'. The payment method is not offered at checkout until the settings are corrected.', 'error');
 
 		return $this->setOnTablePluginParams($name, $id, $table);
 	}
