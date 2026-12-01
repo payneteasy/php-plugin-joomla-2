@@ -127,7 +127,8 @@ namespace Payneteasy {
 			return is_array($loaded) ? $loaded : null;
 		}
 
-		# Checks the values of the admin form before they are stored; returns the messages of the wrong ones
+		# Checks the values of the selected mode (Sandbox or Live, by IS_LIVE); returns the messages of the wrong ones.
+		# Used for the admin form before it is stored, and before the payment method is offered at checkout.
 		public static function value_errors(array $values): array {
 			$rules = [
 				'URL' => [ '|^https://(?:\\w+(?:-\\w+)*\\.)+\\w+/$|', 'gateway URL must be an https address ending with /' ],
@@ -136,7 +137,8 @@ namespace Payneteasy {
 				'CONTROL_KEY' => [ '/^[\\da-f]{8}(?:-[\\da-f]{4}){3}-[\\da-f]{12}$/i', 'control key has an invalid format' ] ];
 
 			$errors = [];
-			foreach ([ 'SANDBOX' => 'Sandbox', 'LIVE' => 'Live' ] as $section => $title)
+			$is_live = is_scalar($values['IS_LIVE'] ?? null) && (bool)$values['IS_LIVE'];
+			foreach ($is_live ? [ 'LIVE' => 'Live' ] : [ 'SANDBOX' => 'Sandbox' ] as $section => $title)
 				foreach ($rules as $key => [ $re, $msg ]) {
 					$v = is_scalar($values[$section.'_'.$key] ?? null) ? trim((string)$values[$section.'_'.$key]) : '';
 
