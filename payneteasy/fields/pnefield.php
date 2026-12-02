@@ -42,10 +42,17 @@ class JFormFieldPnefield extends JFormField {
 
 		$endpoint_label = $cfg['IS_MULTICURR'] ? 'Endpoint Group ID' : 'Endpoint ID';
 
-		return sprintf('%s<div class="text-muted"><small>%s</small></div>',
+		// Whether a key is saved: the key itself is not shown
+		$key_status = !$is_secret ? ''
+			: ((string)$this->value !== ''
+				? '<div class="text-success"><small>'.Text::_('PAYNETEASY_KEY_SAVED').'</small></div>'
+				: '<div class="text-danger"><small>'.Text::_('PAYNETEASY_KEY_NOT_SAVED').'</small></div>');
+
+		return sprintf('%s%s<div class="text-muted"><small>%s</small></div>',
 			$field->type == 'Checkbox'
 				? '<label>'.$field->getInput().Text::_($this->element['label'].'_LABEL').'</label>'
 				: $field->getInput(),
+			$key_status,
 			sprintf(Text::_($this->element['label'].'_DESC'), $off_hidden ?? '', $on_hidden ?? '', $endpoint_label ?? ''));
 	}
 }
