@@ -564,18 +564,109 @@ class plgVmPaymentPayneteasy extends vmPSPlugin {
 	public function plgVmDeclarePluginParamsPaymentVM3(&$data)
 		{ return $this->declarePluginParams('payment', $data); } 
 
+	// What the settings save must correct once VirtueMart has stored the form (see onStoreInstallPluginTable)
+	private static ?array $pendingSettings = null;
+
 	// The Payneteasy settings of the admin form are checked when the payment method is stored.
-	// VirtueMart calls this before the form data is bound to the table: the plugin is known by $name.
+	// VirtueMart calls this before it stores the form data as it is, so the corrections are
+	// made right after the store: an empty control key field keeps the stored key, and the
+	// wrong settings of the selected mode keep their stored values.
 	public function plgVmSetOnTablePluginParamsPayment($name, $id, &$table) {
 		$post = (array)vRequest::getPost();
+		self::$pendingSettings = null;
 
-		// VirtueMart stores the form as it is; a method with wrong settings is not offered at checkout
-		if ($name === self::ELEMENT_NAME && isset($post['params']) && is_array($post['params'])
-				&& ($errors = PneConfig::value_errors($post['params'])))
-			JFactory::getApplication()->enqueueMessage('Payneteasy: '.htmlspecialchars(join('; ', $errors), ENT_QUOTES, 'UTF-8')
-				.'. The payment method is not offered at checkout until the settings are corrected.', 'error');
+		if ($name === self::ELEMENT_NAME && isset($post['params']) && is_array($post['params'])) {
+			$methodId = (int)($post['virtuemart_paymentmethod_id'] ?? 0);
+			$stored = $methodId ? self::storedParams($methodId) : [];
+			$submitted = array_map(fn($v) => is_scalar($v) ? trim((string)$v) : '', $post['params']);
+			$restore = [];
+
+			// The key is not shown in the form: an empty field keeps the stored key
+			foreach ([ 'SANDBOX_CONTROL_KEY', 'LIVE_CONTROL_KEY' ] as $k)
+				if (($submitted[$k] ?? '') === '' && ($stored[$k] ?? '') !== '')
+					[ $submitted[$k], $restore[$k] ] = [ $stored[$k], $stored[$k] ];
+
+			$invalid = PneConfig::invalid_keys($submitted);
+			foreach (array_keys($invalid) as $k)
+				if (($stored[$k] ?? '') !== '')
+					$restore[$k] = $stored[$k];
+
+			// A new method, or one without valid stored values: it is stored unpublished
+			$unpublish = (bool)array_diff_key($invalid, $restore) || (bool)array_filter(array_intersect_key($restore, $invalid), fn($v) => '' === $v);
+
+			if ($invalid)
+				JFactory::getApplication()->enqueueMessage('Payneteasy: '.htmlspecialchars(join('; ', $invalid), ENT_QUOTES, 'UTF-8')
+					.($unpublish ? '. The payment method is unpublished until the settings are corrected.' : '. These settings were not changed: the stored values are kept.'), 'error');
+
+			if ($restore || $unpublish)
+				self::$pendingSettings = [ 'id' => $methodId, 'restore' => $restore, 'unpublish' => $unpublish ];
+		}
 
 		return $this->setOnTablePluginParams($name, $id, $table);
+	}
+
+	// VirtueMart calls this right after it has stored the payment method
+	public function onStoreInstallPluginTable($jplugin_id = null) {
+		$ret = parent::onStoreInstallPluginTable();
+
+		if (null !== ($pending = self::$pendingSettings)) {
+			self::$pendingSettings = null;
+			self::correctStoredParams($pending);
+		}
+
+		return $ret;
+	}
+
+	// The stored settings of a Payneteasy payment method as [ key => string ]
+	private static function storedParams(int $methodId): array {
+		$Db = JFactory::getDbo();
+		$raw = (string)$Db->setQuery($Db->getQuery(true)
+			->select($Db->quoteName('payment_params'))
+			->from($Db->quoteName('#__virtuemart_paymentmethods'))
+			->where($Db->quoteName('virtuemart_paymentmethod_id').' = '.$methodId)
+			->where($Db->quoteName('payment_element').' = '.$Db->quote(self::ELEMENT_NAME)))->loadResult();
+
+		// VirtueMart keeps them as KEY="json value"|KEY="json value"|...
+		$params = [];
+		if (preg_match_all('/(?:^|\|)([A-Z_]+)=("(?:[^"\\\\]|\\\\.)*")/', $raw, $m, PREG_SET_ORDER))
+			foreach ($m as [ , $k, $json ])
+				$params[$k] = is_scalar($v = json_decode($json)) ? (string)$v : '';
+
+		return $params;
+	}
+
+	// Puts the kept values back into the stored settings and unpublishes the method if needed
+	private static function correctStoredParams(array $pending): void {
+		$Db = JFactory::getDbo();
+
+		// A new method has got its id when it was stored: the latest Payneteasy method
+		$methodId = $pending['id'] ?: (int)$Db->setQuery($Db->getQuery(true)
+			->select('MAX('.$Db->quoteName('virtuemart_paymentmethod_id').')')
+			->from($Db->quoteName('#__virtuemart_paymentmethods'))
+			->where($Db->quoteName('payment_element').' = '.$Db->quote(self::ELEMENT_NAME)))->loadResult();
+		if (!$methodId)
+			return;
+
+		$raw = (string)$Db->setQuery($Db->getQuery(true)
+			->select($Db->quoteName('payment_params'))
+			->from($Db->quoteName('#__virtuemart_paymentmethods'))
+			->where($Db->quoteName('virtuemart_paymentmethod_id').' = '.$methodId))->loadResult();
+
+		foreach ($pending['restore'] as $k => $v) {
+			$pair = $k.'='.json_encode((string)$v);
+			$count = 0;
+			$raw = preg_replace_callback('/(^|\|)'.preg_quote($k, '/').'="(?:[^"\\\\]|\\\\.)*"/', fn($m) => $m[1].$pair, $raw, 1, $count);
+			if (!$count)
+				$raw .= $pair.'|';
+		}
+
+		$Query = $Db->getQuery(true)
+			->update($Db->quoteName('#__virtuemart_paymentmethods'))
+			->set($Db->quoteName('payment_params').' = '.$Db->quote($raw))
+			->where($Db->quoteName('virtuemart_paymentmethod_id').' = '.$methodId);
+		if ($pending['unpublish'])
+			$Query->set($Db->quoteName('published').' = 0');
+		$Db->setQuery($Query)->execute();
 	}
 
 	public function plgVmOnShowOrderFEPayment($virtuemart_order_id, $virtuemart_paymentmethod_id, &$payment_name)
