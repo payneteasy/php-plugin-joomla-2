@@ -10,6 +10,10 @@ use Payneteasy\PneConfig;
 use Payneteasy\PneUnknownResultException;
 
 class plgVmPaymentPayneteasy extends vmPSPlugin {
+	// TRUE when the gateway could not be asked while its notification was processed:
+	// the notification is answered with an error, so the gateway may send it again
+	private bool $retryCallback = false;
+
 	private const ELEMENT_NAME = 'payneteasy';
 
 	// Seconds between two status requests of one order made for the customer (the waiting page asks about every 4 seconds)
@@ -402,7 +406,7 @@ class plgVmPaymentPayneteasy extends vmPSPlugin {
 
 		// The gateway's notification is answered with a short text, without a redirect
 		if ($isCallback)
-			self::answerCallback();
+			self::answerCallback($this->retryCallback);
 
 		if (null !== $raw) {
 			echo $raw;
@@ -411,9 +415,13 @@ class plgVmPaymentPayneteasy extends vmPSPlugin {
 	}
 
 	// The gateway's notification gets this answer, it is not a page for the customer
-	private static function answerCallback(): void {
+	private static function answerCallback(bool $retry = false): void {
 		header('Content-Type: text/plain; charset=UTF-8');
-		echo 'OK';
+
+		if ($retry)
+			http_response_code(503);
+
+		echo $retry ? 'error' : 'OK';
 		JFactory::getApplication()->close();
 	}
 
@@ -454,13 +462,13 @@ class plgVmPaymentPayneteasy extends vmPSPlugin {
 		// The id given by the gateway callback (e.g. the answer to the sale request was lost) counts only if the gateway knows it for this order
 		$reqId = preg_match('/^\d{1,24}$/', $reqId = self::reqStr('orderid')) && !in_array($reqId, $ids, true) ? $reqId : null;
 
-		[ $approved, $mismatch, $last, $is_pending, $form ] = [ null, null, null, false, null ];
+		[ $approved, $mismatch, $last, $is_pending, $form, $failed ] = [ null, null, null, false, null, false ];
 
 		foreach (array_merge($ids, (array)$reqId) as $i => $id) {
 			try
 				{ $aResult = self::Api($Method)->status([ 'client_orderid' => $BT->order_number, 'orderid' => $id ]); }
 			catch (Exception $e)
-				{ $aResult = []; }
+				{ [ $aResult, $failed ] = [ [], true ]; }
 
 			$status = trim((string)($aResult['status'] ?? ''));
 
@@ -521,6 +529,10 @@ class plgVmPaymentPayneteasy extends vmPSPlugin {
 
 		// Only a final gateway status changes the order: while the result of any attempt is not known, it waits for payment
 		if ($is_pending) {
+			// A status request failed: the gateway is asked to repeat its notification
+			if ($isCallback && $failed)
+				$this->retryCallback = true;
+
 			// The 3-D Secure page of the gateway: only for the customer of the order
 			if ($isCustomer && isset($form))
 				return $form;
