@@ -29,7 +29,12 @@ class JFormFieldPnefield extends JFormField {
 		$this->element['size'] = 38;
 
 		$field = FormHelper::loadFieldType($this->element['fieldtype'] ?? 'text');
-		$field->setup($this->element, $this->value, $this->group);
+
+		// The control key is not put into the page: an empty field keeps the stored key
+		$is_secret = (string)$this->element['fieldtype'] === 'password';
+		$field->setup($this->element, $is_secret ? '' : $this->value, $this->group);
+		if ($is_secret && (string)$this->value !== '')
+			$field->hint = Text::_('PAYNETEASY_KEY_STORED_HINT');
 
 		$cfg = $this->form->getData()->toArray()['params'];
 		if (in_array(($name = (string)$this->element['name']), ['IS_LIVE','IS_MULTICURR']))

@@ -129,7 +129,11 @@ namespace Payneteasy {
 
 		# Checks the values of the selected mode (Sandbox or Live, by IS_LIVE); returns the messages of the wrong ones.
 		# Used for the admin form before it is stored, and before the payment method is offered at checkout.
-		public static function value_errors(array $values): array {
+		public static function value_errors(array $values): array
+			{ return array_values(self::invalid_keys($values)); }
+
+		# The wrong settings of the selected mode as [ setting key => message ]
+		public static function invalid_keys(array $values): array {
 			$rules = [
 				'URL' => [ '|^https://(?:\\w+(?:-\\w+)*\\.)+\\w+/$|', 'gateway URL must be an https address ending with /' ],
 				'END_POINT' => [ '/^\\d{1,10}$/', 'endpoint ID must be a number' ],
@@ -138,13 +142,13 @@ namespace Payneteasy {
 
 			$errors = [];
 			$is_live = is_scalar($values['IS_LIVE'] ?? null) && (bool)$values['IS_LIVE'];
-			foreach ($is_live ? [ 'LIVE' => 'Live' ] : [ 'SANDBOX' => 'Sandbox' ] as $section => $title)
-				foreach ($rules as $key => [ $re, $msg ]) {
-					$v = is_scalar($values[$section.'_'.$key] ?? null) ? trim((string)$values[$section.'_'.$key]) : '';
+			[ $section, $title ] = $is_live ? [ 'LIVE', 'Live' ] : [ 'SANDBOX', 'Sandbox' ];
+			foreach ($rules as $key => [ $re, $msg ]) {
+				$v = is_scalar($values[$section.'_'.$key] ?? null) ? trim((string)$values[$section.'_'.$key]) : '';
 
-					if (!preg_match($re, $v))
-						$errors[] = "$title $msg";
-				}
+				if (!preg_match($re, $v))
+					$errors[$section.'_'.$key] = "$title $msg";
+			}
 
 			return $errors;
 		}
