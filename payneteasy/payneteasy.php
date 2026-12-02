@@ -74,20 +74,82 @@ class plgVmPaymentPayneteasy extends vmPSPlugin {
 				.'`id` INT UNSIGNED NOT NULL AUTO_INCREMENT, `order_number` VARCHAR(64) NOT NULL, `virtuemart_order_id` INT UNSIGNED NOT NULL,'
 				.' `payneteasy_order_id` VARCHAR(48) NOT NULL, `created_on` DATETIME NOT NULL,'
 				.' PRIMARY KEY (`id`), KEY `order_number` (`order_number`), KEY `virtuemart_order_id` (`virtuemart_order_id`)) DEFAULT CHARSET=utf8mb4')->execute();
+
+			// The payment form of an attempt with its amount: an open form is used again instead of a new sale
+			$columns = $db->setQuery('SHOW COLUMNS FROM '.$db->quoteName($name))->loadColumn() ?: [];
+			foreach ([ 'redirect_url' => 'VARCHAR(1024) NULL', 'amount' => 'VARCHAR(32) NULL', 'currency' => 'CHAR(3) NULL' ] as $column => $type)
+				if (!in_array($column, $columns, true))
+					$db->setQuery('ALTER TABLE '.$db->quoteName($name).' ADD `'.$column.'` '.$type)->execute();
 		}
 
 		return $name;
 	}
 
-	private static function addAttempt(stdClass $Details, string $paynet_id): void {
+	private static function addAttempt(stdClass $Details, string $paynet_id, array $form = []): void {
 		[ $db, $table ] = [ JFactory::getDbo(), self::attemptsTable() ];
 
 		if ($paynet_id === '' || $db->setQuery('SELECT COUNT(*) FROM '.$db->quoteName($table)
 				.' WHERE `order_number`='.$db->quote($Details->order_number).' AND `payneteasy_order_id`='.$db->quote($paynet_id))->loadResult())
 			return;
 
-		$db->setQuery('INSERT INTO '.$db->quoteName($table).' (`order_number`, `virtuemart_order_id`, `payneteasy_order_id`, `created_on`) VALUES ('
-			.join(',', [ $db->quote($Details->order_number), (int)$Details->virtuemart_order_id, $db->quote($paynet_id), $db->quote(JFactory::getDate()->toSql()) ]).')')->execute();
+		$db->setQuery('INSERT INTO '.$db->quoteName($table).' (`order_number`, `virtuemart_order_id`, `payneteasy_order_id`, `created_on`, `redirect_url`, `amount`, `currency`) VALUES ('
+			.join(',', [ $db->quote($Details->order_number), (int)$Details->virtuemart_order_id, $db->quote($paynet_id), $db->quote(JFactory::getDate()->toSql()),
+				isset($form['redirect_url']) ? $db->quote($form['redirect_url']) : 'NULL',
+				isset($form['amount']) ? $db->quote($form['amount']) : 'NULL',
+				isset($form['currency']) ? $db->quote($form['currency']) : 'NULL' ]).')')->execute();
+	}
+
+	// The lock of the order: one sale or response of the order at a time
+	private static function orderLock(string $order_number): string
+		{ return 'payneteasy_'.substr(hash('sha256', $order_number), 0, 40); }
+
+	/**
+	 * What the gateway knows about the earlier attempts of the order, asked before a new sale:
+	 * 'paid' (an attempt is approved), 'form' with the url of the open payment form of the latest attempt
+	 * (same amount and currency), 'pending' (the result of an attempt is not known), '' (a new sale may start).
+	 */
+	private function earlierAttempts(stdClass $Details, $Method): array {
+		$db = JFactory::getDbo();
+		$rows = $db->setQuery('SELECT `payneteasy_order_id`, `redirect_url`, `amount`, `currency` FROM '.$db->quoteName(self::attemptsTable())
+			.' WHERE `order_number`='.$db->quote($Details->order_number).' ORDER BY `id` DESC')->loadAssocList('payneteasy_order_id') ?: [];
+		$currency = strtoupper((string)ShopFunctions::getCurrencyByID($Details->order_currency, 'currency_code_3'));
+		[ $pending, $form ] = [ false, null ];
+
+		foreach (array_values($this->attemptIds($Details)) as $i => $id) {
+			try
+				{ $aResult = self::Api($Method)->status([ 'client_orderid' => $Details->order_number, 'orderid' => $id ]); }
+			catch (Exception $e)
+				{ $aResult = []; }
+
+			// The gateway answers for any id: only an answer about this order counts; no answer at all means the result is not known
+			if ($aResult && (($aResult['merchant-order-id'] ?? '') !== (string)$Details->order_number || ($aResult['paynet-order-id'] ?? '') !== $id))
+				continue;
+
+			$status = trim((string)($aResult['status'] ?? ''));
+
+			if ('approved' == $status)
+				return [ 'paid', null ];
+
+			if (in_array($status, [ 'declined', 'filtered', 'error' ], true))
+				continue;
+
+			// The open payment form of the latest attempt, for the same amount and currency as the order now
+			$row = $rows[$id] ?? [];
+			if (0 === $i && $Method->IS_FORM && 'processing' == $status
+					&& strpos((string)($row['redirect_url'] ?? ''), 'https://') === 0
+					&& is_numeric($row['amount'] ?? null) && (int)round((float)$row['amount'] * 100) === (int)round((float)$Details->order_total * 100)
+					&& strtoupper((string)($row['currency'] ?? '')) === $currency)
+				$form = $row['redirect_url'];
+			else
+				$pending = true;
+		}
+
+		if (isset($form))
+			return [ 'form', $form ];
+
+		// A payment form that was left unpaid (or one for another amount) does not stop a new sale;
+		// a card payment with an unknown result does
+		return [ $pending && !$Method->IS_FORM ? 'pending' : '', null ];
 	}
 
 	// Gateway ids of all payment attempts of the order, newest first
@@ -199,8 +261,8 @@ class plgVmPaymentPayneteasy extends vmPSPlugin {
 		return $Details;
 	}
 
-	private function updateDetails(stdClass $Details, array $aResult) {
-		self::addAttempt($Details, (string)($aResult['paynet-order-id'] ?? $aResult['orderid'] ?? ''));
+	private function updateDetails(stdClass $Details, array $aResult, array $form = []) {
+		self::addAttempt($Details, (string)($aResult['paynet-order-id'] ?? $aResult['orderid'] ?? ''), $form);
 
 		$this->storePSPluginInternalData([
 			'virtuemart_order_id'         => $Details->virtuemart_order_id,
@@ -238,25 +300,52 @@ class plgVmPaymentPayneteasy extends vmPSPlugin {
 
 		$Details = $this->Details($aOrder);
 
-		try
-			{ $aResult = self::Api($Method)->sale(array_merge($this->saleData($Cart, $Details), $Method->IS_FORM ? [] : $this->cardData())); }
-		catch (PneUnknownResultException $e) {
-			// No answer from the gateway: the sale may have gone through, the order stays pending
-			VmModel::getModel('orders')->_updateOrderHist($Details->virtuemart_order_id, $Details->order_status ?? 'P', 0, self::_T('PAYMENT_UNKNOWN'));
+		// One sale or response of the order at a time: a repeated confirmation waits for the first one
+		$Db = JFactory::getDbo();
+		$lock = self::orderLock((string)$Details->order_number);
+
+		if ((string)$Db->setQuery('SELECT GET_LOCK('.$Db->quote($lock).', 30)')->loadResult() !== '1') {
 			vRequest::setVar('html', self::_T('PAYMENT_UNKNOWN'));
 			return null;
 		}
-		catch (Exception $e) {
-			vRequest::setVar('html', $this->updateOrder_html($Details, $Method, 'D'));
-			return null;
+
+		try {
+			// An earlier attempt of the order is paid or still in progress: no second sale,
+			// the customer gets its result page (or its open payment form)
+			[ $earlier, $formUrl ] = $this->earlierAttempts($Details, $Method);
+
+			if ('' !== $earlier) {
+				[ $Cart->_confirmDone, $Cart->_dataValidated ] = [ false, false ];
+				$Cart->setCartIntoSession();
+				$redirect = $formUrl ?? $this->returnUrl($Details);
+			}
+			else {
+				try
+					{ $aResult = self::Api($Method)->sale($saleData = array_merge($this->saleData($Cart, $Details), $Method->IS_FORM ? [] : $this->cardData())); }
+				catch (PneUnknownResultException $e) {
+					// No answer from the gateway: the sale may have gone through, the order stays pending
+					VmModel::getModel('orders')->_updateOrderHist($Details->virtuemart_order_id, $Details->order_status ?? 'P', 0, self::_T('PAYMENT_UNKNOWN'));
+					vRequest::setVar('html', self::_T('PAYMENT_UNKNOWN'));
+					return null;
+				}
+				catch (Exception $e) {
+					vRequest::setVar('html', $this->updateOrder_html($Details, $Method, 'D'));
+					return null;
+				}
+
+				[ $Cart->_confirmDone, $Cart->_dataValidated ] = [ false, false ];
+
+				$Cart->setCartIntoSession();
+				$this->updateDetails($Details, $aResult, [ 'redirect_url' => $aResult['redirect-url'] ?? null, 'amount' => (string)$saleData['amount'], 'currency' => (string)$saleData['currency'] ]);
+				unset($saleData);
+
+				$redirect = $aResult['redirect-url'] ?? $this->returnUrl($Details);
+			}
 		}
+		finally
+			{ $Db->setQuery('SELECT RELEASE_LOCK('.$Db->quote($lock).')')->execute(); }
 
-		[ $Cart->_confirmDone, $Cart->_dataValidated ] = [ false, false ];
-
-		$Cart->setCartIntoSession();
-		$this->updateDetails($Details, $aResult);
-
-		JFactory::getApplication()->redirect($aResult['redirect-url'] ?? $this->returnUrl($Details));
+		JFactory::getApplication()->redirect($redirect);
 	}
 
 	public function plgVmOnPaymentResponseReceived(string &$html, &$paymentResponse) {
@@ -293,7 +382,7 @@ class plgVmPaymentPayneteasy extends vmPSPlugin {
 
 		// One response per order at a time: a parallel response waits for the lock and then reads the order as it is
 		$Db = JFactory::getDbo();
-		$lock = 'payneteasy_'.substr(hash('sha256', (string)$aOrder['details']['BT']->order_number), 0, 40);
+		$lock = self::orderLock((string)$aOrder['details']['BT']->order_number);
 
 		if ((string)$Db->setQuery('SELECT GET_LOCK('.$Db->quote($lock).', 30)')->loadResult() !== '1') {
 			// Another response of the order is still running: the order is not changed here, the customer waits
