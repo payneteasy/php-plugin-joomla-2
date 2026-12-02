@@ -2,7 +2,7 @@
 	'use strict'
 
 	var fields = 'credit_card_number card_printed_name expire_month expire_year cvv2'.split(' ')
-	var selector = fields.map(name => '[name="'+name+'"]').join(',')
+	var selector = fields.map(name => '[data-pne-name="'+name+'"]').join(',')
 
 	var checks = {
 		credit_card_number: /^\d{12,19}$/,
@@ -17,7 +17,6 @@
 			if (name == 'cvv2')
 				return
 
-			var el = document.querySelector('[name="'+name+'"]')
 			// Card fields are not kept in the browser
 			sessionStorage.removeItem('pne_'+name)
 		})
@@ -36,14 +35,14 @@
 	}
 
 	function expiryNotPast() {
-		var m = Number($('[name="expire_month"]').val())
-		var y = Number($('[name="expire_year"]').val())
+		var m = Number($('[data-pne-name="expire_month"]').val())
+		var y = Number($('[data-pne-name="expire_year"]').val())
 		var now = new Date()
 		return y > now.getFullYear() || (y == now.getFullYear() && m >= now.getMonth() + 1)
 	}
 
 	function validateField($f) {
-		var name = $f.attr('name')
+		var name = $f.attr('data-pne-name')
 		var valid = checks[name].test($f.val())
 			&& (name != 'credit_card_number' || luhnValid($f.val()))
 			&& (name != 'expire_month' && name != 'expire_year' || expiryNotPast())
@@ -54,10 +53,11 @@
 	$(document).on('input', selector, e => {
 		var $f = $(e.target)
 		validateField($f)
-		if (e.target.name == 'expire_month')
-			validateField($('[name="expire_year"]'))
-		if (e.target.name == 'expire_year')
-			validateField($('[name="expire_month"]'))
+		var name = $f.attr('data-pne-name')
+		if (name == 'expire_month')
+			validateField($('[data-pne-name="expire_year"]'))
+		if (name == 'expire_year')
+			validateField($('[data-pne-name="expire_month"]'))
 	})
 
 	document.addEventListener('click', e => {
@@ -74,7 +74,11 @@
 			e.stopImmediatePropagation()
 			$invalid.trigger('focus')
 			$invalid.get(0).scrollIntoView({ behavior: 'smooth', block: 'center' })
+			return
 		}
+
+		// Only the confirmation of the order sends the card
+		$fields.each((i, f) => f.setAttribute('name', f.getAttribute('data-pne-name')))
 	}, true)
 
 	restore()

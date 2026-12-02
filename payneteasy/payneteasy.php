@@ -45,6 +45,10 @@ class plgVmPaymentPayneteasy extends vmPSPlugin {
 	private static function _T(string $arg): string
 		{ return JText::_('PAYNETEASY_'.strtoupper($arg)); }
 
+	// TRUE when the current request came over https
+	private static function isHttps(): bool
+		{ return \Joomla\CMS\Uri\Uri::getInstance()->isSsl(); }
+
 	private static function Api($Method): PneApi
 		{ return self::$Api ??= new PneApi( PneConfig::fetchkey_only(fn($k) => strpos($k, 'IS_') === 0 ? (bool)($Method->$k ?? null) : ($Method->$k ?? null)) ); }
 
@@ -322,6 +326,11 @@ class plgVmPaymentPayneteasy extends vmPSPlugin {
 				[ $Cart->_confirmDone, $Cart->_dataValidated ] = [ false, false ];
 				$Cart->setCartIntoSession();
 				$redirect = $formUrl ?? $this->returnUrl($Details);
+			}
+			elseif (!$Method->IS_FORM && !self::isHttps()) {
+				// Card data is taken only over https
+				vRequest::setVar('html', self::_T('PAYMENT_HTTPS_REQUIRED'));
+				return null;
 			}
 			else {
 				try
@@ -652,8 +661,9 @@ class plgVmPaymentPayneteasy extends vmPSPlugin {
 
 			$html = $this->getPluginHtml($Method, $selected, $salesPrice);
 
+			// The card fields are shown only on an https page
 			if (!$Method->IS_FORM)
-				$html .= $this->renderByLayout('cardform', [ 'Method' => $Method ]);
+				$html .= self::isHttps() ? $this->renderByLayout('cardform', [ 'Method' => $Method ]) : '<p>'.htmlspecialchars(self::_T('PAYMENT_HTTPS_REQUIRED')).'</p>';
 
 			$htmlIn[$this->_psType][$Method->$idN] = $html;
 			$ret = true;

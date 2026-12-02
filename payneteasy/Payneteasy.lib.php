@@ -299,7 +299,8 @@ namespace Payneteasy {
 			if (isset($str) || $add_login)
 				$data['login'] = $this->login;
 
-			$data['control'] = sha1($str ?? "{$this->end_point}{$data['client_orderid']}".($data['amount'] * 100)."{$data['email']}{$this->control_key}");
+			// The amount in minor units as an integer: a float product like 19.99 * 100 may print as 1998.9999999999998
+			$data['control'] = sha1($str ?? "{$this->end_point}{$data['client_orderid']}".(int)round((float)$data['amount'] * 100)."{$data['email']}{$this->control_key}");
 			return $data;
 		}
 
