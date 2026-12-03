@@ -77,8 +77,7 @@ namespace Payneteasy {
 			'IS_LIVE' => [ '0' ],
 			'IS_FORM' => [ '0' ],
 			'IS_SSN_REQUIRED' => [ '0' ],
-			'DEBUG_TRACE' => [ '0' ],
-			'DEBUG_FAKE' => [ '0' ] ];
+			'DEBUG_TRACE' => [ '0' ] ];
 
 		private function __construct() {}
 
@@ -228,7 +227,6 @@ namespace Payneteasy {
 
 		# these are debug mode flags in admin section
 		public const DEBUG_TRACE_REQUESTS = 0b01;
-		public const DEBUG_FAKE_REQUESTS = 0b10;
 
 		private string $gate, $login, $control_key, $end_point;
 		private bool $is_form, $is_multicurr;
@@ -238,7 +236,7 @@ namespace Payneteasy {
 			[ $this->gate, $this->login, $this->control_key, $this->end_point ]
 				= array_map(fn($k) => $Cfg->{($Cfg->IS_LIVE ? 'LIVE_' : 'SANDBOX_').$k}, ['URL','LOGIN','CONTROL_KEY','END_POINT']);
 			[ $this->is_form, $this->is_multicurr, $this->debug_flags ]
-				= [ (bool)$Cfg->IS_FORM, (bool)$Cfg->IS_MULTICURR, self::is_debug_mode() ? ((int)$Cfg->DEBUG_TRACE + (int)$Cfg->DEBUG_FAKE) : 0 ];
+				= [ (bool)$Cfg->IS_FORM, (bool)$Cfg->IS_MULTICURR, self::is_debug_mode() ? (int)$Cfg->DEBUG_TRACE : 0 ];
 		}
 
 		public static function is_debug_mode(): bool
@@ -254,7 +252,7 @@ namespace Payneteasy {
 				return true;
 
 			$Curl = curl_init($url = sprintf('https://api.github.com/repos/%s/releases/latest', $repo));
-			curl_setopt_array($Curl, [ CURLOPT_USERAGENT => self::USERAGENT, CURLOPT_RETURNTRANSFER => 1, CURLOPT_CONNECTTIMEOUT => 10 ]);
+			curl_setopt_array($Curl, [ CURLOPT_USERAGENT => self::USERAGENT, CURLOPT_RETURNTRANSFER => 1, CURLOPT_CONNECTTIMEOUT => 10, CURLOPT_TIMEOUT => 20 ]);
 
 			$response = curl_exec($Curl);
 
@@ -289,8 +287,9 @@ namespace Payneteasy {
 		public function sale(array $data): array
 			{ return $this->execute($this->is_form ? 'sale-form' : 'sale', $this->signed($data)); }
 
+		// The refund is signed with login, order ids, amount in minor units and currency
 		public function return(array $data): array
-			{ return $this->execute('return', $this->signed($data, null, true)); }
+			{ return $this->execute('return', $this->signed($data, "{$this->login}{$data['client_orderid']}{$data['orderid']}".(int)round((float)$data['amount'] * 100)."{$data['currency']}{$this->control_key}")); }
 
 		public function status(array $data): array
 			{ return $this->execute('status', $this->signed($data, "{$this->login}{$data['client_orderid']}{$data['orderid']}{$this->control_key}")); }
@@ -310,18 +309,6 @@ namespace Payneteasy {
 			if ($this->debug_flags & self::DEBUG_TRACE_REQUESTS) {
 				trace([ 'REQUEST' => $url ], ' -- ');
 				trace($data, ' -> ');
-			}
-
-			if ($this->debug_flags & self::DEBUG_FAKE_REQUESTS) {
-				trigger_error('DEBUG_MODE, gate requests/responses are fake', E_USER_WARNING);
-
-				$fake = [
-					'sale' => [ 'type' => 'async-response' ],
-					'sale-form' => [ 'type' => 'async-response' ],
-					'status' => [ 'status' => 'approved' ],
-					'return' => [ 'status' => 'approved' ] ];
-
-				return array_merge($fake[$action], [ 'merchant-order-id' => $data['client_orderid'], 'paynet-order-id' => time(), 'serial-number' => '00000000-0000-0000-0000-000000000000' ]);
 			}
 
 			$Curl = curl_init($url);
