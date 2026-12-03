@@ -16,6 +16,10 @@ class plgVmPaymentPayneteasy extends vmPSPlugin {
 
 	private const ELEMENT_NAME = 'payneteasy';
 
+	// Status of a paid order: Confirmed, the standard VirtueMart status of a payment
+	// received (Completed and Shipped are set by the shop later)
+	private const STATUS_PAID = 'C';
+
 	// Seconds between two status requests of one order made for the customer (the waiting page asks about every 4 seconds)
 	private const STATUS_INTERVAL = 3;
 
@@ -290,7 +294,7 @@ class plgVmPaymentPayneteasy extends vmPSPlugin {
 
 	private function updateOrder_html(stdClass $Details, TablePaymentmethods $Method, string $status, bool $is_error=false): string {
 		[ $upd['virtuemart_order_id'], $upd['order_status'], $upd['customer_notified'], $upd['comments'] ]
-			= [ $Details->virtuemart_order_id, $status, (int)($status == 'F'), self::_T('PAYMENT_' .['D'=>'DECLINED','F'=>'APPROVED','E'=>'ERROR'][$is_error ? 'E' : $status]) ];
+			= [ $Details->virtuemart_order_id, $status, (int)($status == self::STATUS_PAID), self::_T('PAYMENT_' .['D'=>'DECLINED',self::STATUS_PAID=>'APPROVED','E'=>'ERROR'][$is_error ? 'E' : $status]) ];
 
 		VmModel::getModel('orders')->updateStatusForOneOrder($Details->virtuemart_order_id, $upd);
 
@@ -513,7 +517,7 @@ class plgVmPaymentPayneteasy extends vmPSPlugin {
 
 		if ($approved) {
 			$this->updateDetails($BT, $approved);
-			$text = $this->updateOrder_html($BT, $Method, 'F');
+			$text = $this->updateOrder_html($BT, $Method, self::STATUS_PAID);
 
 			if ($isCustomer)
 				[ $paymentResponse, $html ] = $this->resultPage($BT, $text, $thanks);
@@ -594,6 +598,12 @@ class plgVmPaymentPayneteasy extends vmPSPlugin {
 			return false;
 
 		@touch($mark);
+
+		// The files of old orders are removed now and then
+		if (mt_rand(1, 100) === 1)
+			foreach ((array)glob(dirname($mark).'/payneteasy-status-*') as $old)
+				if (is_file($old) && time() - (int)@filemtime($old) > 86400)
+					@unlink($old);
 
 		return true;
 	}
