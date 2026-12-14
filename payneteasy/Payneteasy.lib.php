@@ -329,16 +329,29 @@ namespace Payneteasy {
 
 			$response = curl_exec($Curl);
 			$errno = curl_errno($Curl);
+			$http = (int)curl_getinfo($Curl, CURLINFO_HTTP_CODE);
+
+			# Only https is allowed: nothing leaves before the TLS handshake is finished, so the request
+			# may have reached the gateway only after it. The gateway's own refusals and permanent redirects
+			# mean that the request was not accepted.
+			$sent = curl_getinfo($Curl, CURLINFO_APPCONNECT_TIME) > 0;
 
 			if ($err = curl_error($Curl))
 				$errmsg = "Card processing error, CURL error: '$err'";
-			elseif (($err = curl_getinfo($Curl, CURLINFO_HTTP_CODE)) != 200)
-				$errmsg = "Card processing error, HTTP code: '$err'";
+			elseif ($http != 200) {
+				$errmsg = "Card processing error, HTTP code: '$http'";
 
-			curl_close($Curl);
+				if (in_array($http, [ 301, 307, 308, 401, 403, 404, 405, 411, 413, 414, 429 ], true))
+					$sent = false;
+			}
 
-			# timeout, empty reply, broken connection or a gateway server error: the request may have been processed
-			if (in_array($errno, [ 28, 52, 56 ], true) || (!$errno && (!empty($errmsg) ? $err >= 500 : empty($response))))
+			# curl_close() does nothing since PHP 8.0 and is deprecated since 8.5
+			if (PHP_VERSION_ID < 80000)
+				curl_close($Curl);
+
+			# timeout, empty reply, broken connection or an error answer of a request that may have been
+			# processed: the result is not known
+			if ((!empty($errmsg) || empty($response)) && $sent)
 				throw new PneUnknownResultException($errmsg ?? 'Card processing response is empty', $data);
 			elseif (!empty($errmsg))
 				throw new PneException($errmsg, $data);

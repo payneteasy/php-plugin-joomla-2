@@ -7,6 +7,7 @@ include_once 'Payneteasy.lib.php';
 
 use Payneteasy\PneApi;
 use Payneteasy\PneConfig;
+use Payneteasy\PneException;
 use Payneteasy\PneUnknownResultException;
 
 class plgVmPaymentPayneteasy extends vmPSPlugin {
@@ -97,12 +98,56 @@ class plgVmPaymentPayneteasy extends vmPSPlugin {
 		return $name;
 	}
 
+	// The mark of a card sale whose result is not known (gateway id 0): written BEFORE the sale request,
+	// removed when the request did not leave or was refused, replaced by the real attempt when the sale is created
+	private static function addMarker(stdClass $Details): int {
+		$db = JFactory::getDbo();
+		$db->setQuery('INSERT INTO '.$db->quoteName(self::attemptsTable()).' (`order_number`, `virtuemart_order_id`, `payneteasy_order_id`, `created_on`) VALUES ('
+			.join(',', [ $db->quote($Details->order_number), (int)$Details->virtuemart_order_id, $db->quote('0'), $db->quote(JFactory::getDate()->toSql()) ]).')')->execute();
+
+		if (($id = (int)$db->insertid()) <= 0)
+			throw new \Exception('The mark of the sale was not stored');
+
+		return $id;
+	}
+
+	private static function removeMarker(int $id): void {
+		$db = JFactory::getDbo();
+		$db->setQuery('DELETE FROM '.$db->quoteName(self::attemptsTable()).' WHERE `id`='.$id.' AND `payneteasy_order_id`='.$db->quote('0'))->execute();
+	}
+
+	private static function hasMarker(string $order_number): bool {
+		$db = JFactory::getDbo();
+
+		return (bool)$db->setQuery('SELECT COUNT(*) FROM '.$db->quoteName(self::attemptsTable())
+			.' WHERE `order_number`='.$db->quote($order_number).' AND `payneteasy_order_id`='.$db->quote('0'))->loadResult();
+	}
+
+	// $form: redirect_url, amount, currency of the attempt; marker_id: the mark written before this sale;
+	// adopt: the id comes from a signed gateway notification and takes the newest mark of the order, if there is one
 	private static function addAttempt(stdClass $Details, string $paynet_id, array $form = []): void {
 		[ $db, $table ] = [ JFactory::getDbo(), self::attemptsTable() ];
 
 		if ($paynet_id === '' || $db->setQuery('SELECT COUNT(*) FROM '.$db->quoteName($table)
 				.' WHERE `order_number`='.$db->quote($Details->order_number).' AND `payneteasy_order_id`='.$db->quote($paynet_id))->loadResult())
 			return;
+
+		$marker = (int)($form['marker_id'] ?? 0);
+
+		if (!$marker && !empty($form['adopt']))
+			$marker = (int)$db->setQuery('SELECT `id` FROM '.$db->quoteName($table).' WHERE `order_number`='.$db->quote($Details->order_number)
+				.' AND `payneteasy_order_id`='.$db->quote('0').' ORDER BY `id` DESC', 0, 1)->loadResult();
+
+		if ($marker) {
+			$db->setQuery('UPDATE '.$db->quoteName($table).' SET `payneteasy_order_id`='.$db->quote($paynet_id)
+				.', `redirect_url`='.(isset($form['redirect_url']) ? $db->quote($form['redirect_url']) : 'NULL')
+				.', `amount`='.(isset($form['amount']) ? $db->quote($form['amount']) : 'NULL')
+				.', `currency`='.(isset($form['currency']) ? $db->quote($form['currency']) : 'NULL')
+				." WHERE `id`=$marker AND `payneteasy_order_id`=".$db->quote('0'))->execute();
+
+			if ($db->getAffectedRows() > 0)
+				return;
+		}
 
 		$db->setQuery('INSERT INTO '.$db->quoteName($table).' (`order_number`, `virtuemart_order_id`, `payneteasy_order_id`, `created_on`, `redirect_url`, `amount`, `currency`) VALUES ('
 			.join(',', [ $db->quote($Details->order_number), (int)$Details->virtuemart_order_id, $db->quote($paynet_id), $db->quote(JFactory::getDate()->toSql()),
@@ -126,6 +171,12 @@ class plgVmPaymentPayneteasy extends vmPSPlugin {
 			.' WHERE `order_number`='.$db->quote($Details->order_number).' ORDER BY `id` DESC')->loadAssocList('payneteasy_order_id') ?: [];
 		$currency = strtoupper((string)ShopFunctions::getCurrencyByID($Details->order_currency, 'currency_code_3'));
 		[ $pending, $form ] = [ false, null ];
+
+		// A card sale of the order whose result is not known: no new sale until the gateway's notification brings its id
+		if (self::hasMarker((string)$Details->order_number)) {
+			error_log("Payneteasy: order {$Details->order_number} is blocked for new card sales: the result of an earlier sale is not known");
+			return [ 'pending', null ];
+		}
 
 		foreach (array_values($this->attemptIds($Details)) as $i => $id) {
 			try
@@ -249,11 +300,11 @@ class plgVmPaymentPayneteasy extends vmPSPlugin {
 
 	private function cardData(): array {
 		return [
-			'credit_card_number' => preg_replace('/\D+/', '', vRequest::getString('credit_card_number')),
-			'card_printed_name'  => trim(vRequest::getString('card_printed_name')),
-			'expire_month'       => sprintf('%02d', vRequest::getString('expire_month')),
-			'expire_year'        => vRequest::getString('expire_year'),
-			'cvv2'               => vRequest::getString('cvv2') ];
+			'credit_card_number' => preg_replace('/\D+/', '', self::reqStr('credit_card_number')),
+			'card_printed_name'  => trim(self::reqStr('card_printed_name')),
+			'expire_month'       => sprintf('%02d', (int)self::reqStr('expire_month')),
+			'expire_year'        => self::reqStr('expire_year'),
+			'cvv2'               => self::reqStr('cvv2') ];
 	}
 
 	private function Details($aOrder, bool $withPayneteasy=false): stdClass  {
@@ -337,23 +388,67 @@ class plgVmPaymentPayneteasy extends vmPSPlugin {
 				return null;
 			}
 			else {
-				try
-					{ $aResult = self::Api($Method)->sale($saleData = array_merge($this->saleData($Cart, $Details), $Method->IS_FORM ? [] : $this->cardData())); }
+				[ $marker, $requested ] = [ 0, false ];
+
+				try {
+					// The mark of a card sale is written before the request: if no answer comes back, the card may have been charged
+					if (!$Method->IS_FORM)
+						$marker = self::addMarker($Details);
+
+					$saleData = array_merge($this->saleData($Cart, $Details), $Method->IS_FORM ? [] : $this->cardData());
+					$Api = self::Api($Method);
+					$requested = true;
+					$aResult = $Api->sale($saleData);
+				}
 				catch (PneUnknownResultException $e) {
-					// No answer from the gateway: the sale may have gone through, the order stays pending
+					// No answer from the gateway: the sale may have gone through, the mark stays and the order stays pending
 					VmModel::getModel('orders')->_updateOrderHist($Details->virtuemart_order_id, $Details->order_status ?? 'P', 0, self::_T('PAYMENT_UNKNOWN'));
 					vRequest::setVar('html', self::_T('PAYMENT_UNKNOWN'));
 					return null;
 				}
-				catch (Exception $e) {
-					vRequest::setVar('html', $this->updateOrder_html($Details, $Method, 'D'));
+				catch (\Throwable $e) {
+					// A failure after the request left that is not a gateway exception (e.g. an unreadable answer):
+					// the sale may have been made, the mark stays
+					if ($marker && $requested && !($e instanceof PneException)) {
+						error_log('Payneteasy: '.get_class($e).' after the card sale request of order '.$Details->order_number);
+						VmModel::getModel('orders')->_updateOrderHist($Details->virtuemart_order_id, $Details->order_status ?? 'P', 0, self::_T('PAYMENT_UNKNOWN'));
+						vRequest::setVar('html', self::_T('PAYMENT_UNKNOWN'));
+						return null;
+					}
+
+					// The request did not leave or was refused: nothing was sold
+					if ($marker)
+						self::removeMarker($marker);
+
+					vRequest::setVar('html', $this->updateOrder_html($Details, $Method, 'D', !$requested));
+					return null;
+				}
+
+				// A card sale answered without a gateway id
+				if ($marker && !preg_match('/^[1-9]\d*$/', (string)($aResult['paynet-order-id'] ?? ''))) {
+					if (in_array($aResult['type'] ?? '', [ 'error', 'validation-error' ], true)) {
+						self::removeMarker($marker);
+						vRequest::setVar('html', $this->updateOrder_html($Details, $Method, 'D'));
+					}
+					else {
+						// Not a clear refusal: the sale may have been made, the mark stays
+						VmModel::getModel('orders')->_updateOrderHist($Details->virtuemart_order_id, $Details->order_status ?? 'P', 0, self::_T('PAYMENT_UNKNOWN'));
+						vRequest::setVar('html', self::_T('PAYMENT_UNKNOWN'));
+					}
+
 					return null;
 				}
 
 				[ $Cart->_confirmDone, $Cart->_dataValidated ] = [ false, false ];
 
 				$Cart->setCartIntoSession();
-				$this->updateDetails($Details, $aResult, [ 'redirect_url' => $aResult['redirect-url'] ?? null, 'amount' => (string)$saleData['amount'], 'currency' => (string)$saleData['currency'] ]);
+				try
+					{ $this->updateDetails($Details, $aResult, [ 'redirect_url' => $aResult['redirect-url'] ?? null, 'amount' => (string)$saleData['amount'], 'currency' => (string)$saleData['currency'], 'marker_id' => $marker ]); }
+				catch (\Throwable $e) {
+					// The sale is made: the customer is not shown a database error. The gateway's notification
+					// (or the return of the customer) brings the attempt to the order.
+					error_log('Payneteasy: the attempt of order '.$Details->order_number.' was not recorded: '.get_class($e));
+				}
 				unset($saleData);
 
 				$redirect = $aResult['redirect-url'] ?? $this->returnUrl($Details);
@@ -401,10 +496,12 @@ class plgVmPaymentPayneteasy extends vmPSPlugin {
 		$Db = JFactory::getDbo();
 		$lock = self::orderLock((string)$aOrder['details']['BT']->order_number);
 
-		if ((string)$Db->setQuery('SELECT GET_LOCK('.$Db->quote($lock).', 30)')->loadResult() !== '1') {
-			// Another response of the order is still running: the order is not changed here, the customer waits
+		// the gateway's notification waits longer than a sale request can run (60 seconds)
+		if ((string)$Db->setQuery('SELECT GET_LOCK('.$Db->quote($lock).', '.($isCallback ? 75 : 30).')')->loadResult() !== '1') {
+			// Another response of the order is still running (a card sale may hold the lock for a minute): the order is
+			// not changed here, the customer waits, the gateway is asked to repeat its notification
 			if ($isCallback)
-				self::answerCallback();
+				self::answerCallback(true);
 
 			if (!$isCallback && self::isCustomer($aOrder['details']['BT'], $reqOrderId))
 				$html = self::tickerHtml($reqOrderId, $methodId, self::returnKey($reqOrderId, (string)$aOrder['details']['BT']->order_number));
@@ -492,7 +589,7 @@ class plgVmPaymentPayneteasy extends vmPSPlugin {
 				if (!$is_ours || !isset($aResult['transaction-type']))
 					continue;
 
-				self::addAttempt($BT, $id);
+				self::addAttempt($BT, $id, [ 'adopt' => true ]);
 			}
 			elseif (!$is_ours)
 				$status = '';
@@ -514,6 +611,10 @@ class plgVmPaymentPayneteasy extends vmPSPlugin {
 					$form = $aResult['html'];
 			}
 		}
+
+		// A status request failed and no attempt is approved: the gateway is asked to repeat its notification
+		if ($isCallback && $failed && !$approved)
+			$this->retryCallback = true;
 
 		if ($approved) {
 			$this->updateDetails($BT, $approved);
@@ -540,6 +641,14 @@ class plgVmPaymentPayneteasy extends vmPSPlugin {
 			return null;
 		}
 
+		// The mark of a card sale whose result is not known: the order is not declined by an older attempt
+		if (self::hasMarker((string)$BT->order_number)) {
+			if ($isCustomer)
+				$html = self::_T('PAYMENT_UNKNOWN');
+
+			return null;
+		}
+
 		// Only a final gateway status changes the order: while the result of any attempt is not known, it waits for payment
 		if ($is_pending) {
 			// A status request failed: the gateway is asked to repeat its notification
@@ -556,8 +665,13 @@ class plgVmPaymentPayneteasy extends vmPSPlugin {
 			return null;
 		}
 
-		if (!$last)
+		if (!$last) {
+			// Only the mark of a card sale is known: its result is not known yet
+			if ($isCustomer && self::hasMarker((string)$BT->order_number))
+				$html = self::_T('PAYMENT_UNKNOWN');
+
 			return null;
+		}
 
 		$this->updateDetails($BT, $last);
 		$text = $this->updateOrder_html($BT, $Method, 'D', 'error' == $last['status']);
