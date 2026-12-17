@@ -172,7 +172,11 @@ class plgVmPaymentPayneteasy extends vmPSPlugin {
 		$currency = strtoupper((string)ShopFunctions::getCurrencyByID($Details->order_currency, 'currency_code_3'));
 		[ $pending, $form ] = [ false, null ];
 
-		// A card sale of the order whose result is not known: no new sale until the gateway's notification brings its id
+		// A card sale of the order whose result is not known: the gateway is asked for it by the order number;
+		// no new sale while its result is not known
+		if (self::hasMarker((string)$Details->order_number))
+			$this->resolveMarker($Details, $Method);
+
 		if (self::hasMarker((string)$Details->order_number)) {
 			error_log("Payneteasy: order {$Details->order_number} is blocked for new card sales: the result of an earlier sale is not known");
 			return [ 'pending', null ];
@@ -213,6 +217,90 @@ class plgVmPaymentPayneteasy extends vmPSPlugin {
 		// A payment form that was left unpaid (or one for another amount) does not stop a new sale;
 		// a card payment with an unknown result does
 		return [ $pending && !$Method->IS_FORM ? 'pending' : '', null ];
+	}
+
+	/**
+	 * A card sale of the order without an answer (a mark without a gateway id): the gateway is asked for the sale by
+	 * the order number. A sale of this order and its amount that the order does not know yet gets the mark. When the
+	 * gateway has no other sale of the order and the mark is at least 30 minutes old, the marks are removed and the
+	 * order may be paid again. Any other answer (several sales with this number, no answer) leaves the mark.
+	 */
+	private function resolveMarker(stdClass $BT, $Method): bool {
+		[ $db, $table, $number ] = [ JFactory::getDbo(), self::attemptsTable(), (string)$BT->order_number ];
+		$mark = $db->setQuery('SELECT `id`, `created_on` FROM '.$db->quoteName($table).' WHERE `order_number`='.$db->quote($number)
+			.' AND `payneteasy_order_id`='.$db->quote('0').' ORDER BY `id` DESC', 0, 1)->loadAssoc();
+
+		if (!$mark)
+			return false;
+
+		try
+			{ $aResult = self::Api($Method)->statusByOrder($number); }
+		catch (\Throwable $e) {
+			error_log("Payneteasy: the sale of order $number was not looked up (".get_class($e).')');
+			return false;
+		}
+
+		if (($aResult['merchant-order-id'] ?? '') !== $number)
+			return false;
+
+		$id = (string)($aResult['paynet-order-id'] ?? '');
+		$known = in_array($id, $this->attemptIds($BT), true);
+
+		if (preg_match('/^[1-9]\d{0,23}$/', $id) && !$known) {
+			// Only the sale itself
+			if (strtolower(trim((string)($aResult['transaction-type'] ?? ''))) !== 'sale') {
+				error_log("Payneteasy: the operation $id found by the number of order $number is not a sale: it is not attached");
+				return false;
+			}
+
+			// The same order number may belong to another shop on the endpoint or to an old database: only a sale of the
+			// amount and currency of this order, created around the time of its mark, is taken
+			$markTime = JFactory::getDate((string)$mark['created_on'])->toUnix();
+			$created = strtotime((string)($aResult['transaction-date'] ?? ''));
+
+			if (!self::isPaidInFull($BT, $aResult) || !$created || $created < $markTime - 600 || $created > $markTime + 3600) {
+				self::noteOnce($BT, "PaynetEasy: the payment $id with the number of this order was found in the gateway, but its amount, currency or time does not match the request of this order. It was not attached: check the payments in the PaynetEasy account.");
+				return false;
+			}
+
+			self::addAttempt($BT, $id, [ 'marker_id' => (int)$mark['id'], 'amount' => (string)($aResult['amount'] ?? ''), 'currency' => strtoupper(substr((string)($aResult['currency'] ?? ''), 0, 3)) ]);
+			self::noteOnce($BT, "PaynetEasy: the card payment $id of this order, whose request got no answer, was found in the gateway and attached to the order.");
+
+			return false;
+		}
+
+		// The only sale of this number is an attempt the order knows: the request without an answer made no sale
+		$error = trim((string)($aResult['error-message'] ?? ''));
+		// (several sales with this number are answered without an id)
+		$none = $known || (($aResult['status'] ?? '') === 'error' && $error === 'ORDER_NOT_FOUND');
+
+		if (!$none) {
+			error_log("Payneteasy: the sale of order $number was not found by its number: ".preg_replace('/[^A-Za-z0-9_ .:-]/', '', substr(($aResult['status'] ?? '').' '.($aResult['error-message'] ?? ''), 0, 120)));
+			return false;
+		}
+
+		if (time() - JFactory::getDate((string)$mark['created_on'])->toUnix() < 1800)
+			return false;
+
+		$db->setQuery('DELETE FROM '.$db->quoteName($table).' WHERE `order_number`='.$db->quote($number).' AND `payneteasy_order_id`='.$db->quote('0'))->execute();
+		self::noteOnce($BT, 'PaynetEasy: the card payment request of this order got no answer, and 30 minutes later the gateway has no payment of it. The order can be paid again.');
+
+		return true;
+	}
+
+	// A note in the order history for the merchant (the customer is not notified), once per text
+	private static function noteOnce(stdClass $BT, string $text): void {
+		try {
+			$db = JFactory::getDbo();
+
+			if ((int)$db->setQuery('SELECT COUNT(*) FROM '.$db->quoteName('#__virtuemart_order_histories').' WHERE `virtuemart_order_id`='
+					.(int)$BT->virtuemart_order_id.' AND `comments`='.$db->quote($text))->loadResult() > 0)
+				return;
+
+			VmModel::getModel('orders')->_updateOrderHist((int)$BT->virtuemart_order_id, (string)$BT->order_status, 0, $text);
+		}
+		catch (\Throwable $e)
+			{ error_log('Payneteasy: the note of order '.(string)$BT->order_number.' was not saved ('.get_class($e).')'); }
 	}
 
 	// Gateway ids of all payment attempts of the order, newest first
@@ -565,6 +653,10 @@ class plgVmPaymentPayneteasy extends vmPSPlugin {
 			return null;
 		}
 
+		// A card sale without an answer: the gateway is asked for it by the order number first; a notification
+		// of the gateway names its sale itself and is checked by its id below
+		$freed = !$isCallback && self::hasMarker((string)$BT->order_number) && $this->resolveMarker($BT, $Method);
+
 		// All attempts of the order are checked, newest first: an approved one wins.
 		// The gateway is always asked, nothing is taken from the request.
 		$ids = $this->attemptIds($BT);
@@ -669,6 +761,9 @@ class plgVmPaymentPayneteasy extends vmPSPlugin {
 			// Only the mark of a card sale is known: its result is not known yet
 			if ($isCustomer && self::hasMarker((string)$BT->order_number))
 				$html = self::_T('PAYMENT_UNKNOWN');
+			// The gateway has no sale of the lost request: the payment did not happen, the customer may pay again
+			elseif ($isCustomer && $freed)
+				$html = self::_T('PAYMENT_ERROR');
 
 			return null;
 		}
