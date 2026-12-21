@@ -170,7 +170,7 @@ class plgVmPaymentPayneteasy extends vmPSPlugin {
 		$rows = $db->setQuery('SELECT `payneteasy_order_id`, `redirect_url`, `amount`, `currency` FROM '.$db->quoteName(self::attemptsTable())
 			.' WHERE `order_number`='.$db->quote($Details->order_number).' ORDER BY `id` DESC')->loadAssocList('payneteasy_order_id') ?: [];
 		$currency = strtoupper((string)ShopFunctions::getCurrencyByID($Details->order_currency, 'currency_code_3'));
-		[ $pending, $form ] = [ false, null ];
+		[ $pending, $form, $reversed ] = [ false, null, false ];
 
 		// A card sale of the order whose result is not known: the gateway is asked for it by the order number;
 		// no new sale while its result is not known
@@ -194,6 +194,13 @@ class plgVmPaymentPayneteasy extends vmPSPlugin {
 
 			$status = trim((string)($aResult['status'] ?? ''));
 
+			// The money of this sale was returned at the gateway (a refund or a chargeback): it is not a payment, and
+			// no new sale is sent until the shop has checked it
+			if ('approved' == $status && in_array(strtolower(trim((string)($aResult['transaction-type'] ?? ''))), [ 'reversal', 'chargeback' ], true)) {
+				$reversed = true;
+				continue;
+			}
+
 			if ('approved' == $status)
 				return [ 'paid', null ];
 
@@ -211,12 +218,13 @@ class plgVmPaymentPayneteasy extends vmPSPlugin {
 				$pending = true;
 		}
 
-		if (isset($form))
+		// A returned sale needs the shop's check first: its open form is not offered again
+		if (isset($form) && !$reversed)
 			return [ 'form', $form ];
 
 		// A payment form that was left unpaid (or one for another amount) does not stop a new sale;
 		// a card payment with an unknown result does
-		return [ $pending && !$Method->IS_FORM ? 'pending' : '', null ];
+		return [ ($pending && !$Method->IS_FORM) || $reversed ? 'pending' : '', null ];
 	}
 
 	/**
@@ -664,7 +672,7 @@ class plgVmPaymentPayneteasy extends vmPSPlugin {
 		// The id given by the gateway callback (e.g. the answer to the sale request was lost) counts only if the gateway knows it for this order
 		$reqId = preg_match('/^\d{1,24}$/', $reqId = self::reqStr('orderid')) && !in_array($reqId, $ids, true) ? $reqId : null;
 
-		[ $approved, $mismatch, $last, $is_pending, $form, $failed ] = [ null, null, null, false, null, false ];
+		[ $approved, $mismatch, $last, $is_pending, $form, $failed, $reversed ] = [ null, null, null, false, null, false, null ];
 
 		foreach (array_merge($ids, (array)$reqId) as $i => $id) {
 			try
@@ -685,6 +693,13 @@ class plgVmPaymentPayneteasy extends vmPSPlugin {
 			}
 			elseif (!$is_ours)
 				$status = '';
+
+			// An approved return of the money (a refund or a chargeback made at the gateway) is the last operation of
+			// the sale: it is not a payment of the order
+			if ('approved' == $status && in_array(strtolower(trim((string)($aResult['transaction-type'] ?? ''))), [ 'reversal', 'chargeback' ], true)) {
+				$reversed ??= $aResult;
+				continue;
+			}
 
 			if ('approved' == $status && self::isPaidInFull($BT, $aResult)) {
 				$approved = $aResult;
@@ -737,6 +752,25 @@ class plgVmPaymentPayneteasy extends vmPSPlugin {
 		if (self::hasMarker((string)$BT->order_number)) {
 			if ($isCustomer)
 				$html = self::_T('PAYMENT_UNKNOWN');
+
+			return null;
+		}
+
+		// The money of a sale was returned at the gateway: the order is not paid and not declined (also not by another
+		// attempt, also while another attempt is open), the merchant is told once
+		if ($reversed) {
+			if ('payment reversed' != ($this->getDataByOrderId($BT->virtuemart_order_id)->payneteasy_status ?? '')) {
+				$this->updateDetails($BT, array_merge($reversed, [ 'type' => 'payment', 'status' => 'reversed' ]));
+				VmModel::getModel('orders')->_updateOrderHist($BT->virtuemart_order_id, $BT->order_status, 0,
+					sprintf(self::_T('PAYMENT_REVERSED'), (string)($reversed['paynet-order-id'] ?? '')));
+			}
+
+			// A status request failed: the gateway is asked to repeat its notification
+			if ($isCallback && $failed)
+				$this->retryCallback = true;
+
+			if ($isCustomer)
+				$html = self::_T('PAYMENT_CONTACT');
 
 			return null;
 		}
