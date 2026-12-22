@@ -242,40 +242,6 @@ namespace Payneteasy {
 		public static function is_debug_mode(): bool
 			{ return self::DEBUG_MODE || ($_SERVER['DEBUG_MODE'] ?? false); }
 
-		public static function got_upgrade(string $repo, string $curr_ver, string $stored_ver_date, callable $on_upd): bool {
-			if ($stored_ver_date == "$curr_ver ".date('Y-m-d')) # check is daily
-				return false;
-
-			[ $stored_ver ] = explode(' ', $stored_ver_date ?: '0');
-
-			if ($stored_ver && $stored_ver != $curr_ver)
-				return true;
-
-			$Curl = curl_init($url = sprintf('https://api.github.com/repos/%s/releases/latest', $repo));
-			curl_setopt_array($Curl, [ CURLOPT_USERAGENT => self::USERAGENT, CURLOPT_RETURNTRANSFER => 1, CURLOPT_CONNECTTIMEOUT => 10, CURLOPT_TIMEOUT => 20 ]);
-
-			$response = curl_exec($Curl);
-
-			if ($err = curl_error($Curl))
-				$errmsg = "Version request error, CURL message: $err";
-			elseif (($err = curl_getinfo($Curl, CURLINFO_HTTP_CODE)) != 200)
-				$errmsg = "Version request error, HTTP code: '{$err}'";
-
-			if (!empty($errmsg))
-				throw new PneException($errmsg);
-			elseif (empty($response))
-				throw new PneException('Version response is empty');
-
-			curl_close($Curl);
-
-			if (!preg_match('/\bv?(?:\d+\.){1,2}\d+$/', ($tag = array_reverse(preg_split('/ +/', (json_decode($response, true)['name'])))[0]), $match))
-				throw new PneException("Version tag is malformed: '$tag'");
-
-			$on_upd($match[0].' '.date('Y-m-d'));
-
-			return version_compare($match[0], $curr_ver, '>');
-		}
-
 		public function is_auth_valid(): bool {
 			$test = $this->status([ 'client_orderid' => 1, 'orderid' => 1 ]);
 			return $test['status'] == 'approved';
@@ -283,6 +249,12 @@ namespace Payneteasy {
 
 		public function is_form(): bool
 			{ return (bool)$this->is_form; }
+
+		# A gateway notification is signed with sha1(status + orderid + client_orderid + control key)
+		public function is_signed_callback(string $status, string $orderid, string $client_orderid, string $control): bool {
+			return $this->control_key !== '' && $status !== '' && $orderid !== '' && $client_orderid !== ''
+				&& hash_equals(sha1($status.$orderid.$client_orderid.$this->control_key), strtolower($control));
+		}
 
 		public function sale(array $data): array
 			{ return $this->execute($this->is_form ? 'sale-form' : 'sale', $this->signed($data)); }
@@ -364,15 +336,16 @@ namespace Payneteasy {
 				throw new PneException('Card processing response is empty', $data);
 
 			parse_str($response, $result);
-			array_walk($result, fn(&$v) => $v = rtrim($v));
+			# A field sent as an array (key[]=x) is not a value of the answer
+			array_walk($result, fn(&$v) => $v = is_string($v) ? rtrim($v) : '');
 
 			if ($this->debug_flags & self::DEBUG_TRACE_REQUESTS) {
 				trace([ 'RESULT' => $action ], ' -- ');
 				trace($result, ' <- ');
 			}
 
-			if ($result['type'] == 'validation-error')
-				throw new PneException("Card processing returned error: '{$result['error-message']}'", $data, $result, [ 'URL' => $url ]);
+			if (($result['type'] ?? '') == 'validation-error')
+				throw new PneException("Card processing returned error: '".($result['error-message'] ?? '')."'", $data, $result, [ 'URL' => $url ]);
 
 			return $result;
 		}
