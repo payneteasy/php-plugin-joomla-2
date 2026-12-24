@@ -1,18 +1,19 @@
 <?xml version="1.0" encoding="UTF-8" ?>
 <extension version="2.5" type="plugin" group="vmpayment" method="upgrade">
-	<name>Payneteasy payment</name>
-	<creationDate>March 2026</creationDate>
-	<author>Payneteasy</author>
+	<name>VM Payment - PaynetEasy for VirtueMart</name>
+	<creationDate>December 2026</creationDate>
+	<author>PaynetEasy</author>
 	<authorUrl>https://payneteasy.com/</authorUrl>
-	<copyright>Copyright (C) 2026 Payneteasy. All rights reserved.</copyright>
-	<license>Property of Payneteasy</license>
-	<version>1.1.18</version>
-	<description>Payneteasy payment plugin for VirtueMart</description>
+	<copyright>Copyright (C) 2007-2026 PaynetEasy</copyright>
+	<license>GNU General Public License version 2 or later; see LICENSE.txt</license>
+	<version>1.1.19</version>
+	<description>Accept card payments in VirtueMart through the PaynetEasy gateway</description>
 
 	<files>
 		<filename plugin="payneteasy">payneteasy.php</filename>
 		<filename>Payneteasy.lib.php</filename>
 		<filename>install.php</filename>
+		<filename>LICENSE.txt</filename>
 		<folder>assets</folder>
 		<folder>fields</folder>
 		<folder>language</folder>

@@ -1,5 +1,10 @@
 <?php
 /**
+ *  @author    PaynetEasy
+ *  @copyright Copyright (C) 2007-2026 PaynetEasy
+ *  @license   GNU General Public License version 2 or later; see LICENSE.txt
+ */
+/**
  * Generic field wrapper: VirtueMart's own vmconfig form renderer only prints
  * $field->label and $field->input (see administrator/components/com_
  * virtuemart/fields/formrenderer.php) — the standard description attribute

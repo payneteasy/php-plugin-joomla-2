@@ -1,4 +1,9 @@
 <?php
+/**
+ *  @author    PaynetEasy
+ *  @copyright Copyright (C) 2007-2026 PaynetEasy
+ *  @license   GNU General Public License version 2 or later; see LICENSE.txt
+ */
 	defined('_JEXEC') or die;
 	vmJsApi::addJScript('/plugins/vmpayment/payneteasy/assets/js/checkout.js', false, false, true);
 	$css = fn($tail) => " style=\"display:block;height:auto;padding:.375rem .75rem;font-size:1rem;line-height:1.5;color:#212529;background-color:#fff;border:1px solid #dee2e6;border-radius:.375rem;width:$tail\"";
