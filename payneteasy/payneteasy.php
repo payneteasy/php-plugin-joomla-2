@@ -648,6 +648,27 @@ class plgVmPaymentPayneteasy extends vmPSPlugin {
 		return $data;
 	}
 
+	// The token of the card fields: random, kept in the Joomla session, the same for the whole session (the checkout may
+	// show the payment methods again). The VirtueMart confirmation of the order has no token of its own.
+	private static function cardToken(): string {
+		$Session = JFactory::getApplication()->getSession();
+		$token = $Session->get('payneteasy.card_token');
+
+		if (!is_string($token) || !preg_match('/^[0-9a-f]{32}$/', $token))
+			$Session->set('payneteasy.card_token', $token = bin2hex(random_bytes(16)));
+
+		return $token;
+	}
+
+	// TRUE when the confirmation came from the card fields of this session: card data is taken only with their token
+	// (posted, not in the address), so a request from another site does not start a card payment
+	private static function isCardTokenValid(): bool {
+		$token = JFactory::getApplication()->getSession()->get('payneteasy.card_token');
+		$given = JFactory::getApplication()->getInput()->post->getString('pne_card_token', '');
+
+		return is_string($token) && preg_match('/^[0-9a-f]{32}$/', $token) && is_string($given) && hash_equals($token, $given);
+	}
+
 	private function cardData(): array {
 		return [
 			'credit_card_number' => preg_replace('/\D+/', '', self::reqStr('credit_card_number')),
@@ -768,6 +789,14 @@ class plgVmPaymentPayneteasy extends vmPSPlugin {
 				return null;
 			}
 
+			// Card data is taken only from the card fields of this session (their token): a confirmation without it
+			// starts no sale, the payment was not started
+			if (!$Method->IS_FORM && !self::isCardTokenValid()) {
+				error_log('Payneteasy: the card payment of order '.$Details->order_number.' was not started: the card fields token is missing or wrong');
+				vRequest::setVar('html', $this->notStarted($Details, $open));
+				return null;
+			}
+
 			$marker = 0;
 
 			try {
@@ -879,6 +908,13 @@ class plgVmPaymentPayneteasy extends vmPSPlugin {
 				$isCallback = false;
 			}
 
+			// The same signed notification (the same control code) is processed at most once in STATUS_INTERVAL seconds:
+			// a repeat inside the window is asked to come later. Other notifications are not limited.
+			if ($isCallback && !self::claimWindow('notification|'.strtolower(self::reqStr('control')))) {
+				$this->retryCallback = true;
+				$this->answerCallback(self::STATUS_INTERVAL);
+			}
+
 			// Unknown order: the same answer as for any other order
 			if (!$BT)
 				return;
@@ -976,13 +1012,13 @@ class plgVmPaymentPayneteasy extends vmPSPlugin {
 
 	// The gateway's notification gets this answer, it is not a page for the customer: 200 when it is processed (also
 	// when it is left to the merchant with a note), 503 when it has to be repeated, 400 when it names a payment that
-	// is not an attempt of the order
-	private function answerCallback(): void {
+	// is not an attempt of the order; $retryAfter: the seconds the gateway waits before it repeats
+	private function answerCallback(int $retryAfter = 60): void {
 		header('Content-Type: text/plain; charset=UTF-8');
 
 		if ($this->retryCallback) {
 			http_response_code(503);
-			header('Retry-After: 60');
+			header('Retry-After: '.$retryAfter);
 		}
 		elseif ($this->rejectCallback)
 			http_response_code(400);
@@ -1025,8 +1061,11 @@ class plgVmPaymentPayneteasy extends vmPSPlugin {
 		}
 
 		// For the customer the gateway is asked about the order not more often than once in STATUS_INTERVAL
-		// seconds; the gateway's notifications are not limited. In between the customer sees the waiting page.
-		if (!$isCallback && !self::mayAskGateway((string)$BT->order_number)) {
+		// seconds; the gateway's notifications are not limited here (a repeat of the same one is, see above). A customer
+		// return signed by the gateway has its own window, by its control code, and does not take the window of the
+		// order. In between the customer sees the waiting page.
+		if (!$isCallback && !self::claimWindow(self::isSignedCallback($BT, $Method)
+				? 'return|'.strtolower(self::reqStr('control')) : 'order|'.(string)$BT->order_number)) {
 			$html = self::tickerHtml($reqOrderId, $methodId, $key);
 			return null;
 		}
@@ -1155,24 +1194,45 @@ class plgVmPaymentPayneteasy extends vmPSPlugin {
 				self::_T('CHECK_STATUS'));
 	}
 
-	// True when the gateway may be asked about the order now; the time of the request is kept in a file of the Joomla temp folder.
-	// Runs under the lock of the order. Without a writable temp folder the requests are not limited.
-	private static function mayAskGateway(string $orderNumber): bool {
-		$mark = rtrim((string)JFactory::getApplication()->get('tmp_path', sys_get_temp_dir()), '/').'/payneteasy-status-'.substr(hash('sha256', $orderNumber), 0, 32);
+	// A window of STATUS_INTERVAL seconds per key: TRUE when the key was not claimed inside the last STATUS_INTERVAL
+	// seconds (the window starts now), FALSE inside the window. Keys: the order of the customer, a signed customer
+	// return, a signed notification. One small file per key in the Joomla temp folder, its name is a keyed hash (no
+	// order number or control code in clear). Without a usable temp folder the requests are not limited.
+	private static function claimWindow(string $key): bool {
+		$mark = rtrim((string)JFactory::getApplication()->get('tmp_path', sys_get_temp_dir()), '/')
+			.'/payneteasy-status-'.substr(hash_hmac('sha256', $key, (string)JFactory::getApplication()->get('secret')), 0, 32);
 
-		clearstatcache(true, $mark);
-		if (is_file($mark) && time() - (int)@filemtime($mark) < self::STATUS_INTERVAL)
-			return false;
-
-		@touch($mark);
-
-		// The files of old orders are removed now and then
+		// The files of old windows are removed now and then
 		if (mt_rand(1, 100) === 1)
 			foreach ((array)glob(dirname($mark).'/payneteasy-status-*') as $old)
-				if (is_file($old) && time() - (int)@filemtime($old) > 86400)
+				if (is_string($old) && is_file($old) && !is_link($old) && time() - (int)@filemtime($old) > 86400)
 					@unlink($old);
 
-		return true;
+		if (is_link($mark) || !($handle = @fopen($mark, 'c+')))
+			return true;
+
+		try {
+			// Parallel requests of one key (two copies of a notification) take the window one after the other
+			if (!flock($handle, LOCK_EX))
+				return true;
+
+			[ $now, $last ] = [ microtime(true), (float)stream_get_contents($handle) ];
+
+			// A time in the future (a changed clock) does not keep the window
+			if ($last > $now - self::STATUS_INTERVAL && $last <= $now + 1)
+				return false;
+
+			ftruncate($handle, 0);
+			rewind($handle);
+			fwrite($handle, sprintf('%.3F', $now));
+			fflush($handle);
+
+			return true;
+		}
+		finally {
+			flock($handle, LOCK_UN);
+			fclose($handle);
+		}
 	}
 
 	private static function clearBrowserCartForm(): string
@@ -1238,9 +1298,9 @@ class plgVmPaymentPayneteasy extends vmPSPlugin {
 
 			$html = $this->getPluginHtml($Method, $selected, $salesPrice);
 
-			// The card fields are shown only on an https page
+			// The card fields are shown only on an https page; they carry the card token of the session
 			if (!$Method->IS_FORM)
-				$html .= self::isHttps() ? $this->renderByLayout('cardform', [ 'Method' => $Method ]) : '<p>'.htmlspecialchars(self::_T('PAYMENT_HTTPS_REQUIRED')).'</p>';
+				$html .= self::isHttps() ? $this->renderByLayout('cardform', [ 'Method' => $Method, 'cardToken' => self::cardToken() ]) : '<p>'.htmlspecialchars(self::_T('PAYMENT_HTTPS_REQUIRED')).'</p>';
 
 			$htmlIn[$this->_psType][$Method->$idN] = $html;
 			$ret = true;

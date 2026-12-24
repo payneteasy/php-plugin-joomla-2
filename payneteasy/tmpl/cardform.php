@@ -6,6 +6,8 @@
 <style>.vm-payment-plugin-single{flex-wrap:wrap}li:has(.pne-card-fields) .vmpayment_name{margin-left:25px;margin-top:-21px}</style>
 <!-- The fields get their names only when the order is confirmed: other submits of the cart form do not send the card -->
 <fieldset class="pne-card-fields" style="flex-basis:100%;width:100%;margin-top:1rem">
+	<!-- The token of the card fields of this session: the plugin takes card data only with it -->
+	<input type="hidden" name="pne_card_token" value="<?=htmlspecialchars((string)($viewData['cardToken'] ?? ''), ENT_QUOTES, 'UTF-8')?>">
 	<div style="display:flex;gap:1rem;flex-wrap:wrap">
 		<p style="flex:0 0 200px"><label><?=JText::_('PAYNETEASY_CARD_NUMBER')?></label><br>
 			<input data-pne-name="credit_card_number" type="tel" autocomplete="cc-number" maxlength="20"<?=$css('100%')?>></p>
