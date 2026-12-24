@@ -1,6 +1,11 @@
 <?php
+/**
+ *  @author    PaynetEasy
+ *  @copyright Copyright (C) 2007-2026 PaynetEasy
+ *  @license   GNU General Public License version 2 or later; see LICENSE.txt
+ */
 
-defined('JPATH_BASE') or die;
+defined('_JEXEC') or die;
 
 use Joomla\CMS\Factory;
 use Joomla\CMS\Uri\Uri;

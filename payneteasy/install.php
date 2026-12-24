@@ -1,4 +1,9 @@
 <?php
+/**
+ *  @author    PaynetEasy
+ *  @copyright Copyright (C) 2007-2026 PaynetEasy
+ *  @license   GNU General Public License version 2 or later; see LICENSE.txt
+ */
 defined('_JEXEC') or die;
 
 use Joomla\CMS\Factory;
@@ -21,7 +26,7 @@ class PlgvmpaymentpayneteasyInstallerScript {
 				$this->enablePlugin($db, $extensionId);
 				$this->createPluginTable($db);
 
-				if ($paymentMethodId = $this->createPaymentMethodIfMissing($db, $extensionId, (string)$parent->getManifest()->version))
+				if ($paymentMethodId = $this->createPaymentMethodIfMissing($db, $extensionId))
 					$parent->getParent()->message = 'Open the Payneteasy <a class="text-decoration-underline" href="'
 						.htmlspecialchars(Route::_("index.php?option=com_virtuemart&view=paymentmethod&task=edit&cid[]=$paymentMethodId"), ENT_QUOTES, 'UTF-8').'">payment method settings</a>';
 			}
@@ -51,7 +56,7 @@ class PlgvmpaymentpayneteasyInstallerScript {
 		$db->setQuery($query)->execute();
 	}
 
-	private function createPaymentMethodIfMissing($db, int $extensionId, string $version): ?int {
+	private function createPaymentMethodIfMissing($db, int $extensionId): ?int {
 			if (!($tables = $db->getTableList()) || !in_array($db->replacePrefix('#__virtuemart_paymentmethods'), $tables))
 				return null;
 
@@ -67,7 +72,7 @@ class PlgvmpaymentpayneteasyInstallerScript {
 					->where($db->quoteName('virtuemart_paymentmethod_id').'='.$existingId)
 				)->execute();
 
-				$this->createPaymentMethodLangRows($db, $existingId, $tables, $version);
+				$this->createPaymentMethodLangRows($db, $existingId, $tables);
 
 				return $existingId;
 			}
@@ -83,14 +88,23 @@ class PlgvmpaymentpayneteasyInstallerScript {
 				->values(join(',', [ 1, $extensionId, $db->quote(self::ELEMENT), 1, $db->quote(Factory::getDate()->toSql()) ]))
 			)->execute();
 
-			$this->createPaymentMethodLangRows($db, $newId = (int)$db->insertid(), $tables, $version);
+			$this->createPaymentMethodLangRows($db, $newId = (int)$db->insertid(), $tables);
 
 			return $newId;
 	}
 
-	private function createPaymentMethodLangRows($db, int $paymentMethodId, array $tables, string $version): void {
+	// The name and the description of the payment method, only where it has none: an update keeps the texts of the merchant
+	private function createPaymentMethodLangRows($db, int $paymentMethodId, array $tables): void {
 		foreach ($tables as $table) {
 			if (strpos($table, $prefix ??= $db->replacePrefix('#__virtuemart_paymentmethods_')) !== 0)
+				continue;
+
+			$exists = $db->getQuery(true)
+				->select('COUNT(*)')
+				->from($db->quoteName($table))
+				->where($db->quoteName('virtuemart_paymentmethod_id').'='.$paymentMethodId);
+
+			if ((int)$db->setQuery($exists)->loadResult())
 				continue;
 
 			$db->setQuery(
@@ -106,7 +120,7 @@ class PlgvmpaymentpayneteasyInstallerScript {
 					$db->quoteName('payment_name'),
 					$db->quoteName('payment_desc'),
 					$db->quoteName('slug') ])
-				->values(join(',', [ $paymentMethodId, $db->quote("Payneteasy v$version"), $db->quote(''), $db->quote(self::ELEMENT) ]));
+				->values(join(',', [ $paymentMethodId, $db->quote('Credit card (PaynetEasy)'), $db->quote(''), $db->quote(self::ELEMENT) ]));
 
 			$db->setQuery($query)->execute();
 		}
